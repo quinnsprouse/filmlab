@@ -9,9 +9,9 @@ use super::{Develop, DisplayFrame, Running, Wish};
 use crate::camera::{Region, camera_of};
 
 /// How far past the visible edge the detail frame reaches before a strip is rendered there.
-const LEAD: usize = 256;
+const LEAD: usize = 128;
 /// How wide a strip is: narrow enough to render between a few frames of a pan.
-const STRIP: usize = 192;
+const STRIP: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Rect {
@@ -113,9 +113,9 @@ fn blit(into: &mut [u8], to: Rect, from: &[u8], at: Rect) {
 
 fn joined(old: &DisplayFrame, was: Rect, strip: &[u8], at: Rect, to: Rect, full: (usize, usize)) -> DisplayFrame {
     let mut rgba = vec![0u8; to.w * to.h * 4];
-    blit(&mut rgba, to, &old.rgba, was);
+    blit(&mut rgba, to, old.rgba_bytes(), was);
     blit(&mut rgba, to, strip, at);
-    DisplayFrame { width: to.w as u32, height: to.h as u32, rgba, region: to.region(full), histogram: old.histogram.clone() }
+    DisplayFrame { id: super::next_frame_id(), width: to.w as u32, height: to.h as u32, rgba, gpu: None, region: to.region(full), histogram: old.histogram.clone() }
 }
 
 /// A shown detail frame made of strips joined on while panning: it looks right but isn't one render of its window,
@@ -138,34 +138,70 @@ struct Strip {
 
 impl Develop {
     // why: a pan moves the detail frame already on screen; only the edge it uncovers is new, so while the pan goes on a
-    // strip is rendered there and joined on, instead of the whole window once the hand stops. A pan that leaves the
-    // shown window behind altogether is false: its window is rendered whole at once
+    // strip is rendered there and joined on, instead of the whole window once the hand stops. A gesture no strip can
+    // follow (a pinch to another scale, or a pan past the shown window) is false: its window is rendered whole at once
     pub(super) fn pan_ahead(&mut self, cx: &mut Context<Develop>) -> bool {
-        let Some(Strip { plan, base, frame, was, at: strip, to, full }) = (match self.strip() {
-            Some(Ok(strip)) => Some(strip),
-            Some(Err(Ahead::Lost)) => return false,
-            _ => None,
-        }) else {
-            return true;
+        let Strip { plan, base, frame, was, at: strip, to, full } = match self.strip() {
+            Some(Ok(strip)) => strip,
+            Some(Err(Ahead::Covered)) => return true,
+            _ => return false,
         };
         let wish = Wish::new();
-        let rendering = self.rendering(&plan, &wish, cx);
+        let engine = self.engine.clone();
+        let wanted = wish.wanted();
+        let key = super::source_key(&plan.photo_id, plan.level);
+        let mut view = plan.view.clone();
+        if let Some(o) = &plan.overlay {
+            view["overlay"] = o.clone();
+        }
+        if let Some(f) = &plan.film {
+            view["film"] = f.to_value();
+        }
+        view["zeroCopy"] = json!(true);
+        let settings = plan.settings.clone();
+        let film = plan.film.clone();
         self.running = Some(Running { plan, curve_input: false, wish });
         cx.spawn(async move |this, cx| {
-            let rendered = rendering.await;
-            let made = match rendered {
-                Ok(Some(mut f)) if (f.width as usize, f.height as usize) == (strip.w, strip.h) => {
-                    let pixels = f.take_rgba();
-                    Some(
-                        cx.background_spawn(async move {
-                            let _zone = crate::profile::zone!("pan join strip");
-                            joined(&frame, was, &pixels, strip, to, full)
+            let made = cx
+                .background_spawn(async move {
+                    let rendered = engine
+                        .with(|engine| {
+                            crate::library::ensure_luts(engine, film.as_ref())?;
+                            crate::perf::interactive(|| engine.render_develop_while(&key, &settings, &view.to_string(), Some(wanted)))
                         })
-                        .await,
-                    )
-                }
-                _ => None,
-            };
+                        .ok()?
+                        .ok()??;
+                    if (rendered.width as usize, rendered.height as usize) != (strip.w, strip.h) {
+                        return None;
+                    }
+                    let mut rendered = rendered;
+                    let strip_gpu = rendered.take_gpu_frame().and_then(crate::gpu::take_presented);
+                    let _zone = crate::profile::zone!("pan join strip");
+                    if let (Some(old_gpu), Some(new_gpu)) = (frame.gpu.as_ref(), strip_gpu.as_ref())
+                        && let Some(gpu) = crate::gpu::blit_composite(
+                            old_gpu,
+                            [was.x, was.y, was.w, was.h],
+                            new_gpu,
+                            [strip.x, strip.y, strip.w, strip.h],
+                            [to.x, to.y, to.w, to.h],
+                        )
+                    {
+                        return Some(DisplayFrame {
+                            id: super::next_frame_id(),
+                            width: to.w as u32,
+                            height: to.h as u32,
+                            rgba: Vec::new(),
+                            gpu: Some(gpu),
+                            region: to.region(full),
+                            histogram: frame.histogram.clone(),
+                        });
+                    }
+                    match strip_gpu {
+                        Some(gpu) => Some(joined(&frame, was, gpu.read_rgba(), strip, to, full)),
+                        None => Some(joined(&frame, was, &rendered.take_rgba(), strip, to, full)),
+                    }
+                })
+                .await;
             let _ = this.update(cx, |develop, cx| {
                 develop.running = None;
                 if let Some(made) = made
@@ -208,5 +244,40 @@ impl Develop {
         view["window"] = json!([at.x, at.y, at.w, at.h]);
         let plan = Plan { view, region: at.region(full), ..wanted };
         Some(Ok(Strip { plan, base: shown.clone(), frame, was, at, to, full }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn painted(rect: Rect, base: u8) -> Vec<u8> {
+        (0..rect.w * rect.h).flat_map(|i| [base, i as u8, 0, 255]).collect()
+    }
+
+    #[test]
+    fn a_strip_joined_on_fills_the_new_window_from_both_sources() {
+        let (was, strip) = (Rect { x: 10, y: 0, w: 4, h: 2 }, Rect { x: 14, y: 0, w: 2, h: 2 });
+        let to = was.union(strip);
+        let mut joined = vec![0u8; to.w * to.h * 4];
+        blit(&mut joined, to, &painted(was, 1), was);
+        blit(&mut joined, to, &painted(strip, 2), strip);
+        let sources: Vec<u8> = joined.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(sources, [1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2]);
+        assert_eq!(&joined[4 * 4..4 * 4 + 4], &[2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_pan_inside_the_lead_needs_no_strip_and_one_past_it_needs_one_ahead() {
+        let full = (4000, 6000);
+        let shown = Rect { x: 1000, y: 1000, w: 1600, h: 1000 };
+        let inside = Region { u0: 1200.0 / 4000.0, v0: 1150.0 / 6000.0, u1: 2400.0 / 4000.0, v1: 1850.0 / 6000.0 };
+        assert!(matches!(ahead(shown, full, inside), Ahead::Covered));
+        let right = Region { u0: 1500.0 / 4000.0, v0: 1150.0 / 6000.0, u1: 2550.0 / 4000.0, v1: 1850.0 / 6000.0 };
+        let Ahead::Strip(strip, to) = ahead(shown, full, right) else { panic!("a strip to the right") };
+        assert_eq!((strip.x, strip.w, strip.y, strip.h), (2600, STRIP, 1000, 1000));
+        assert_eq!(to.right(), 2600 + STRIP);
+        let far = Region { u0: 3000.0 / 4000.0, v0: 0.1, u1: 3900.0 / 4000.0, v1: 0.2 };
+        assert!(matches!(ahead(shown, full, far), Ahead::Lost));
     }
 }

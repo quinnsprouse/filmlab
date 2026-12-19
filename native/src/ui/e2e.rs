@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use filmlab_engine::core::{self, Engine};
 use gpui_kit::*;
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
 use serde_json::{Value, json};
 
 use super::app::{FilmlabApp, INSPECTOR, MARGIN, Mode, TOP};
@@ -16,7 +18,7 @@ use super::wheels::GradingWheels;
 use crate::camera::Zoom;
 use crate::develop::plans::Plan;
 use crate::develop::{Compare, DisplayFrame, Tool};
-use crate::film::{FilmSettings, Gauge};
+use crate::film::{FilmSettings, Gauge, PhysicalMode, PhysicalRequest, PhysicalStock};
 use crate::library::{Saving, ensure_luts};
 use crate::settings::Settings;
 use crate::stocks::{DEFAULT_NEGATIVE, DEFAULT_PRINT, StockKind};
@@ -43,18 +45,25 @@ struct Look {
 }
 
 fn look(frame: &DisplayFrame) -> Look {
-    look_of(frame.width, frame.height, &frame.rgba)
+    look_of(frame.width, frame.height, frame.rgba_bytes())
 }
 
 fn look_of(width: u32, height: u32, rgba: &[u8]) -> Look {
     let hash = rgba.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
-    let luma: Vec<f64> = rgba.as_chunks::<4>().0.iter().map(|p| (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])) / 255.0).collect();
-    let n = luma.len().max(1) as f64;
-    let mean = luma.iter().sum::<f64>() / n;
-    let spread = (luma.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    for [r, g, b, _] in pixels {
+        let luma = (0.2126 * f64::from(*r) + 0.7152 * f64::from(*g) + 0.0722 * f64::from(*b)) / 255.0;
+        sum += luma;
+        squares += luma * luma;
+    }
+    let n = pixels.len().max(1) as f64;
+    let mean = sum / n;
+    let spread = (squares / n - mean * mean).max(0.0).sqrt();
     let rows = rgba.chunks_exact(width as usize * 4);
     let total = rows.len().max(1) as f64;
-    let flat = rgba.chunks_exact(width as usize * 4).filter(|row| row.as_chunks::<4>().0.iter().all(|p| p == &row[..4])).count() as f64;
+    let flat = rows.filter(|row| row.as_chunks::<4>().0.iter().all(|p| p == &row[..4])).count() as f64;
     Look { hash, mean, spread, flat_rows: flat / total, size: (width, height) }
 }
 
@@ -64,10 +73,22 @@ fn healthy(l: &Look) -> bool {
 
 // why: the same render the loupe asked for, on a fresh engine with its own decode, so a cache, a stale plan or a
 // display bug shows up as a byte difference
-fn reference(path: &Path, facts: &Value, plan: &Plan) -> Result<Vec<u8>, String> {
+fn reference(
+    path: &Path,
+    facts: &Value,
+    plan: &Plan,
+    depth: Option<Arc<filmlab_engine::darkroom::DepthMap>>,
+    semantics: Option<Arc<filmlab_engine::darkroom::SceneSemantics>>,
+) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut engine = Engine::new();
     engine.insert("reference", core::decode(&facts.to_string(), &bytes, plan.level.max_edge())?);
+    if depth.is_some() {
+        engine.set_depth("reference", depth);
+    }
+    if semantics.is_some() {
+        engine.set_semantics("reference", semantics);
+    }
     ensure_luts(&mut engine, plan.film.as_ref())?;
     let mut view = plan.view.clone();
     if let Some(o) = &plan.overlay {
@@ -122,6 +143,10 @@ impl Run {
 
     /// Checks the frame on screen: sane pixels and byte-identical to an independent render of its plan.
     async fn verify(&mut self, cx: &mut AsyncApp, name: &str, detail: bool) -> Option<Look> {
+        if !self.wait(cx, 60, |a, cx| !a.develop.read(cx).scene_analysis_pending()).await {
+            self.check(name, false, "scene analysis still pending after 60 s");
+            return None;
+        }
         if !self.settled(cx, detail).await {
             self.check(name, false, "no settled frame within 60 s");
             return None;
@@ -130,13 +155,17 @@ impl Run {
             self.check(name, false, "no frame or plan on screen");
             return None;
         };
-        let rgba = self.read(cx, |a, cx| {
-            let d = a.develop.read(cx);
-            if detail { d.detail.clone() } else { d.fit.clone() }
-        });
-        let expected = cx.background_spawn(async move { reference(&path, &facts, &plan) }).await;
-        let same = match (&expected, rgba.flatten()) {
-            (Ok(bytes), Some(frame)) => *bytes == frame.rgba,
+        let (rgba, depth, semantics) = self
+            .read(cx, |a, cx| {
+                let d = a.develop.read(cx);
+                let frame = if detail { d.detail.clone() } else { d.fit.clone() };
+                let (depth, semantics) = d.ml_maps(&plan.photo_id);
+                (frame, depth, semantics)
+            })
+            .unwrap_or((None, None, None));
+        let expected = cx.background_spawn(async move { reference(&path, &facts, &plan, depth, semantics) }).await;
+        let same = match (&expected, rgba) {
+            (Ok(bytes), Some(frame)) => *bytes == frame.rgba_bytes(),
             _ => false,
         };
         let detail_text = format!("{}x{} mean {:.3} spread {:.3} flat rows {:.1}% reference {}", shown.size.0, shown.size.1, shown.mean, shown.spread, shown.flat_rows * 100.0, match &expected {
@@ -179,7 +208,18 @@ impl Run {
             .stdout(std::process::Stdio::null())
             .status();
     }
+}
 
+async fn draw_occluded_window(driver: Driver, cx: &mut AsyncApp) {
+    loop {
+        driver.pause(cx, 33).await;
+        let Some(layer) = driver.on_window(cx, |window, _| {
+            if window.is_visible() { None } else { crate::glass::renderer_view(window)?.layer() }
+        }) else { return };
+        if let Some(layer) = layer {
+            layer.display();
+        }
+    }
 }
 
 pub fn start(app: &Entity<FilmlabApp>, window: AnyWindowHandle, cx: &mut App) {
@@ -205,7 +245,15 @@ pub fn start(app: &Entity<FilmlabApp>, window: AnyWindowHandle, cx: &mut App) {
                 run.check(&name, ok, detail);
             }
         } else {
+            let process = NSProcessInfo::processInfo();
+            let activity = process.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
+                ns_string!("Running Filmlab interaction tests"),
+            );
+            let driver = run.driver.clone();
+            let _frames = cx.spawn(async move |cx| draw_occluded_window(driver, cx).await);
             quit_by_key = script(&mut run, cx).await;
+            unsafe { process.endActivity(&activity) };
         }
         eprintln!("e2e done: {} passed, {} failed {:?}", run.passed, run.failed.len(), run.failed);
         if quit_by_key {
@@ -226,6 +274,7 @@ async fn script(run: &mut Run, cx: &mut AsyncApp) -> bool {
     for (name, ok, detail) in cx.background_spawn(async move { super::parity::record(&photo) }).await {
         run.check(&name, ok, detail);
     }
+    pointer_readout(run, cx).await;
     edits(run, cx, &folder, &stem, &facts).await;
     film(run, cx).await;
     color_controls(run, cx).await;
@@ -324,15 +373,20 @@ fn rgba_of(image: &RenderImage) -> Option<Vec<u8>> {
     Some(image.as_bytes(0)?.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect())
 }
 
+fn film_thumbnails_ready(app: &FilmlabApp, cx: &App) -> bool {
+    let library = app.library.read(cx);
+    let tiles = app.browse.order();
+    !tiles.is_empty() && library.indexed() && tiles.len() == library.photos.len() && tiles.iter().all(|id| {
+        let Some(film) = library.record(id).and_then(|r| r.film) else { return false };
+        library.picture(id).is_some_and(|p| p.film == Some(film))
+    })
+}
+
 async fn thumbnails(run: &mut Run, cx: &mut AsyncApp) {
+    run.wait(cx, 10, |a, cx| a.library.read(cx).previews_shown() > 0).await;
     let previews = run.read(cx, |a, cx| a.library.read(cx).previews_shown()).unwrap_or(0);
     run.check("library: camera previews stand in while film thumbnails render", previews > 0, format!("{previews} previews shown"));
-    let filmed = run
-        .wait(cx, 10, |a, cx| {
-            let l = a.library.read(cx);
-            a.browse.order().iter().all(|id| l.record(id).is_some_and(|r| r.film.is_some() && l.picture(id).is_some_and(|p| p.film == r.film)))
-        })
-        .await;
+    let filmed = run.wait(cx, 10, film_thumbnails_ready).await;
     run.check("library: every tile's preview is replaced by its film thumbnail", filmed, "");
     let sample = run
         .read(cx, |a, cx| {
@@ -358,7 +412,7 @@ async fn thumbnails(run: &mut Run, cx: &mut AsyncApp) {
 async fn library(run: &mut Run, cx: &mut AsyncApp) {
     let loaded = run.wait(cx, 120, |a, cx| {
         let l = a.library.read(cx);
-        !l.photos.is_empty() && l.photos.iter().all(crate::library::PhotoRecord::indexed)
+        !l.photos.is_empty() && l.indexed() && a.browse.order().len() == l.photos.len()
     });
     let ready = loaded.await;
     let (count, errors) = run.read(cx, |a, cx| {
@@ -433,6 +487,39 @@ async fn open_first(run: &mut Run, cx: &mut AsyncApp) -> Option<(String, PathBuf
     .flatten()
 }
 
+const POINTED: usize = 24;
+
+/// Moving the pointer across the photo redraws only the colour readout: the editor is drawn from its cache.
+async fn pointer_readout(run: &mut Run, cx: &mut AsyncApp) {
+    run.settled(cx, false).await;
+    run.pause(cx, 300).await;
+    let frame = run.on_window(cx, |window, cx| run.app.upgrade().and_then(|a| a.read(cx).fit_frame(window, cx))).flatten();
+    let Some((frame, _)) = frame else { return run.check("readout: the photo is on screen to point at", false, "") };
+    let draws = |a: &FilmlabApp, cx: &App| (a.renders(), a.cursor.read(cx).renders());
+    let (editor, readout) = run.read(cx, draws).unwrap_or_default();
+    let mut colours = HashSet::new();
+    for step in 0..POINTED {
+        let along = (step as f32 + 0.5) / POINTED as f32;
+        run.hover(cx, point(frame.origin.x + frame.size.width * along, frame.origin.y + frame.size.height * along));
+        run.pause(cx, 20).await;
+        colours.extend(run.read(cx, |a, cx| a.cursor.read(cx).rgb()).flatten());
+    }
+    let (editor_after, readout_after) = run.read(cx, draws).unwrap_or_default();
+    run.check(
+        "readout: pointing across the photo updates the colour readout",
+        colours.len() > 1 && readout_after > readout,
+        format!("{} colours, {} readout draws", colours.len(), readout_after - readout),
+    );
+    run.check("readout: pointing across the photo never rebuilds the editor", editor_after == editor, format!("{} rebuilds over {POINTED} moves", editor_after - editor));
+    let line = run.read(cx, |a, _| a.readout_slot.bounds()).flatten();
+    let width = run.on_window(cx, |window, _| window.viewport_size().width).unwrap_or_default();
+    let in_inspector = line.is_some_and(|b| b.origin.x >= width - px(MARGIN + INSPECTOR) && b.right() <= width - px(MARGIN) && b.origin.y >= px(TOP) && b.size.height > px(0.));
+    run.check("readout: the readout is drawn on its line in the inspector", in_inspector, format!("{line:?}"));
+    run.shoot_inspector(cx, "03b-readout").await;
+}
+
+const DRAG_EDITS: u32 = 30;
+
 async fn edits(run: &mut Run, cx: &mut AsyncApp, folder: &Path, stem: &str, facts: &Value) {
     let Some((before, ..)) = run.shown(cx, false) else { return };
     run.develop(cx, |d, cx| d.edit_controls(&[("light.exposure", 0.7)], "Exposure", cx));
@@ -473,18 +560,88 @@ async fn edits(run: &mut Run, cx: &mut AsyncApp, folder: &Path, stem: &str, fact
 
     let step = run.read(cx, |a, cx| a.develop.read(cx).cursor).unwrap_or(0);
     let mut drafted = false;
-    for i in 0..30 {
+    let mut landed = 0u32;
+    let rebuilds_before = run.read(cx, |a, _| a.renders()).unwrap_or(0);
+    for i in 0..DRAG_EDITS {
         let v = 0.4 + f64::from(i) / 100.0;
         run.develop(cx, move |d, cx| d.edit_controls(&[("light.exposure", v)], "Exposure", cx));
+        let reached = run.wait(cx, 1, |a, cx| {
+            let d = a.develop.read(cx);
+            d.shown_plan(false).is_some_and(|p| p.revision == d.planned_revision())
+        })
+        .await;
+        if reached {
+            landed += 1;
+        }
         run.pause(cx, 16).await;
         drafted |= run.read(cx, |a, cx| a.develop.read(cx).shown_plan(false).is_some_and(crate::develop::plans::is_draft)).unwrap_or(false);
     }
+    let rebuilds = run.read(cx, |a, _| a.renders()).unwrap_or(0).saturating_sub(rebuilds_before);
+    run.check(
+        "edit: a slider drag rebuilds the editor once an edit, not again when its frame lands",
+        landed == DRAG_EDITS && rebuilds <= u64::from(DRAG_EDITS + DRAG_EDITS / 5),
+        format!("{rebuilds} rebuilds over {DRAG_EDITS} edits ({landed} landed, drafts {drafted})"),
+    );
     run.develop(cx, |d, cx| d.release(cx));
     run.verify(cx, "edit: a slider drag settles to a frame that matches an independent render", false).await;
     let added = run.read(cx, |a, cx| a.develop.read(cx).cursor).unwrap_or(0).saturating_sub(step);
-    run.check("edit: a slider drag draws drafts while it moves and is one undo step", drafted && added == 1, format!("drafts shown {drafted}, {added} steps"));
+    run.check("edit: a slider drag renders live while it moves and is one undo step", landed == DRAG_EDITS && added == 1, format!("{landed}/{DRAG_EDITS} live, drafts {drafted}, {added} steps"));
     run.develop(cx, |d, cx| d.undo(cx));
     run.verify(cx, "edit: undoing the drag matches", false).await;
+}
+
+async fn print_exposure_drag(run: &mut Run, cx: &mut AsyncApp, initial: Look) {
+    let revision = |a: &FilmlabApp, cx: &App| a.develop.read(cx).shown_plan(false).map(|p| p.revision);
+    let mut last = run.read(cx, revision).flatten();
+    let mut updates = 0;
+    let start = run.read(cx, history_step).unwrap_or(0);
+    for i in 1..=DRAG_EDITS {
+        let physical = PhysicalRequest { enlarger_ev: i as f32 * 0.05, ..PhysicalRequest::default() };
+        let film = FilmSettings { physical: Some(physical), ..FilmSettings::default() };
+        run.develop(cx, |d, cx| d.edit_film(film, "Print exposure", "film.physical.enlargerEv", cx));
+        run.pause(cx, 16).await;
+        let current = run.read(cx, revision).flatten();
+        if current.is_some() && current != last {
+            updates += 1;
+            last = current;
+        }
+    }
+    run.develop(cx, |d, cx| d.release(cx));
+    let changed = run.verify(cx, "film: a print exposure drag settles to the reference", false).await;
+    let steps = run.read(cx, history_step).unwrap_or(0).saturating_sub(start);
+    run.check(
+        "film: print exposure updates during a continuous drag in one undo step",
+        updates > 1 && steps == 1 && changed.is_some_and(|l| l.hash != initial.hash),
+        format!("{updates} frames over {DRAG_EDITS} edits, {steps} history steps"),
+    );
+    run.develop(cx, |d, cx| d.undo(cx));
+    let restored = run.verify(cx, "film: undoing print exposure matches the reference", false).await;
+    run.check(
+        "film: undo restores the original print and grain",
+        restored == Some(initial),
+        format!("original {:016x}, restored {:016x}", initial.hash, restored.map_or(0, |l| l.hash)),
+    );
+}
+
+async fn physical_bypass(run: &mut Run, cx: &mut AsyncApp, original: Look) {
+    let committed = run.read(cx, |a, cx| a.develop.read(cx).committed_fit().is_some());
+    let stale = run.develop(cx, |d, cx| {
+        d.toggle_section_enabled("film", cx);
+        d.committed_fit().is_some()
+    });
+    run.check("film: only a settled print can be saved for relaunch", committed == Some(true) && stale == Some(false), "");
+    let digital = run.verify(cx, "film: bypass renders the digital edit", false).await;
+    let off = run.read(cx, |a, cx| a.develop.read(cx).shown_plan(false).is_some_and(|p| p.film.is_none()));
+    run.check("film: bypass removes the physical print", off == Some(true) && digital.is_some_and(|l| l.hash != original.hash), "");
+    run.develop(cx, |d, cx| d.edit_controls(&[("light.exposure", -0.8)], "Exposure", cx));
+    let changed = run.verify(cx, "film: exposure renders while bypassed", false).await;
+    run.check("film: digital edits affect the bypassed photo", digital.zip(changed).is_some_and(|(a, b)| a.hash != b.hash), "");
+    run.develop(cx, |d, cx| {
+        d.undo(cx);
+        d.toggle_section_enabled("film", cx);
+    });
+    let restored = run.verify(cx, "film: re-enabling physical processing matches the reference", false).await;
+    run.check("film: bypass preserves the print and grain", restored == Some(original), "");
 }
 
 async fn film(run: &mut Run, cx: &mut AsyncApp) {
@@ -532,6 +689,22 @@ async fn film(run: &mut Run, cx: &mut AsyncApp) {
     run.develop(cx, |d, cx| d.edit_film(dusty, "Dust", "film.dust", cx));
     run.verify(cx, "film: dust setting renders and matches", false).await;
     run.shoot(cx, "04-film").await;
+    let phys_ra4 = FilmSettings { physical: Some(PhysicalRequest::default()), ..FilmSettings::default() };
+    run.develop(cx, |d, cx| d.edit_film(phys_ra4, "Physical Portra 400", "film.physical", cx));
+    let phys_a = run.verify(cx, "film: physical Portra 400 RA-4 renders and matches", false).await;
+    run.check("film: physical stock changes the frame", phys_a.is_some_and(|l| l.hash != base.hash), "");
+    if let Some(initial) = phys_a {
+        print_exposure_drag(run, cx, initial).await;
+        physical_bypass(run, cx, initial).await;
+    }
+    let phys_noritsu = FilmSettings {
+        physical: Some(PhysicalRequest { stock: PhysicalStock::Gold200, output_mode: PhysicalMode::Noritsu, ..PhysicalRequest::default() }),
+        ..FilmSettings::default()
+    };
+    run.develop(cx, |d, cx| d.edit_film(phys_noritsu, "Physical Gold 200 Noritsu", "film.physical.stock", cx));
+    let phys_b = run.verify(cx, "film: physical Gold 200 Noritsu renders and matches", false).await;
+    run.check("film: switching physical stock/mode changes the frame", phys_a.zip(phys_b).is_some_and(|(a, b)| a.hash != b.hash), "");
+    run.shoot(cx, "04b-physical").await;
     run.develop(cx, |d, cx| d.edit_film(film, "Film", "film.reset", cx));
     let restored = run.verify(cx, "film: the original look renders and matches", false).await;
     run.check("film: setting the look back restores the exact frame", restored.is_some_and(|l| l.hash == base.hash), "");
@@ -1056,6 +1229,7 @@ async fn tools(run: &mut Run, cx: &mut AsyncApp) {
     let healed = run.verify(cx, "heal: the healed photo matches", false).await;
     run.check("heal: the spot changes the frame", healed.is_some_and(|l| l.hash != base.hash), "");
     run.shoot(cx, "07-heal").await;
+    zooms_in_tool(run, cx, "heal").await;
     run.key(cx, "cmd-z");
     run.verify(cx, "heal: undoing the spot matches", false).await;
 
@@ -1072,10 +1246,80 @@ async fn tools(run: &mut Run, cx: &mut AsyncApp) {
     let masked = run.verify(cx, "masks: the masked photo matches", false).await;
     run.check("masks: the mask's exposure changes the frame", masked.is_some_and(|l| l.hash != base.hash), format!("mask id {id:?}"));
     run.shoot(cx, "08-masks").await;
+    zooms_in_tool(run, cx, "masks").await;
+    drags_a_pin_zoomed(run, cx).await;
     run.key(cx, "escape");
     let edit = run.wait(cx, 5, move |a, cx| tool(a, cx) == Tool::Edit).await;
     run.check("masks: Escape returns to Edit", edit, "");
     run.verify(cx, "masks: the edit view with a mask matches", false).await;
+}
+
+/// The open tool zooms to 100% with Cmd-1 and lays its overlay over the whole zoomed photo, then Cmd-0 fits again.
+async fn zooms_in_tool(run: &mut Run, cx: &mut AsyncApp, tool: &str) {
+    run.key(cx, "cmd-1");
+    let zoomed = run.wait(cx, 5, |a, cx| (a.develop.read(cx).camera.scale - 1.0).abs() < 1e-3).await;
+    let laid_out = run
+        .on_window(cx, |window, cx| {
+            let app = run.app.upgrade()?;
+            let a = app.read(cx);
+            let (frame, pixels) = a.fit_frame(window, cx)?;
+            let d = a.develop.read(cx);
+            let wide = d.native.0 * d.camera.scale;
+            let shown = f64::from(f32::from(frame.size.width) * window.scale_factor());
+            Some((shown, f64::from(pixels.0), wide))
+        })
+        .flatten();
+    let follows = laid_out.is_some_and(|(shown, pixels, wide)| (shown - wide).abs() <= 2.0 && (pixels - wide).abs() <= 2.0);
+    let detail = laid_out.map_or(String::new(), |(shown, pixels, wide)| format!("box {shown:.0} px, overlay {pixels:.0} px, photo {wide:.0} px"));
+    run.check(&format!("{tool}: Cmd-1 zooms to 100% and the overlay covers the zoomed photo"), zoomed && follows, detail);
+    run.verify(cx, &format!("{tool}: the 100% view matches an independent render"), true).await;
+    run.shoot(cx, &format!("{tool}-zoom")).await;
+    run.key(cx, "cmd-0");
+    let fit = run.wait(cx, 5, |a, cx| !a.is_zoomed(cx)).await;
+    run.check(&format!("{tool}: Cmd-0 fits the photo again"), fit, "");
+}
+
+fn radial_center(a: &FilmlabApp, cx: &App) -> Option<(f64, f64)> {
+    let masks = a.develop.read(cx).settings.as_ref()?.to_value()["masks"].clone();
+    let center = &masks[0]["components"][0]["shape"]["center"];
+    Some((center["x"].as_f64()?, center["y"].as_f64()?))
+}
+
+/// At 200% the photo leaves Masks and comes back still zoomed, and dragging the radial's pin moves its centre by the
+/// dragged distance over the zoomed photo, not over the fitted one.
+async fn drags_a_pin_zoomed(run: &mut Run, cx: &mut AsyncApp) {
+    let tool = |a: &FilmlabApp, cx: &App| a.develop.read(cx).tool;
+    let at_200 = |a: &FilmlabApp, cx: &App| (a.develop.read(cx).camera.scale - 2.0).abs() < 1e-3;
+    run.key(cx, "cmd-2");
+    let zoomed = run.wait(cx, 5, at_200).await;
+    run.key(cx, "e");
+    run.wait(cx, 5, move |a, cx| tool(a, cx) == Tool::Edit).await;
+    run.key(cx, "m");
+    let back = run.wait(cx, 5, move |a, cx| tool(a, cx) == Tool::Masks).await;
+    let kept = run.read(cx, at_200).unwrap_or(false);
+    run.check("masks: leaving and re-entering Masks at 200% stays zoomed", zoomed && back && kept, "");
+    let frame = run.on_window(cx, |window, cx| run.app.upgrade().and_then(|a| a.read(cx).fit_frame(window, cx))).flatten().map(|(b, _)| b);
+    let (Some(frame), Some(start)) = (frame, run.read(cx, radial_center).flatten()) else {
+        run.check("masks: the zoomed radial's pin is on screen", false, "");
+        return;
+    };
+    let pin = point(frame.left() + frame.size.width * start.0 as f32, frame.top() + frame.size.height * start.1 as f32);
+    let shift = 60.0;
+    run.pause(cx, 150).await;
+    run.hold(cx, pin, pin);
+    for step in 1..=4 {
+        run.pause(cx, 30).await;
+        run.move_held(cx, point(pin.x + px(shift * step as f32 / 4.0), pin.y));
+    }
+    run.pause(cx, 30).await;
+    run.release(cx, point(pin.x + px(shift), pin.y));
+    let expected = f64::from(shift / f32::from(frame.size.width));
+    let landed = run.wait(cx, 5, move |a, cx| radial_center(a, cx).is_some_and(|(x, _)| (x - start.0 - expected).abs() < expected * 0.15)).await;
+    let moved = run.read(cx, radial_center).flatten().map_or(f64::NAN, |(x, _)| x - start.0);
+    let still = run.read(cx, at_200).unwrap_or(false);
+    run.check("masks: dragging the pin at 200% moves the centre by the zoomed distance", landed && still, format!("moved {moved:.5}, expected {expected:.5}, pin at {pin:?}"));
+    run.key(cx, "cmd-0");
+    run.wait(cx, 5, |a, cx| !a.is_zoomed(cx)).await;
 }
 
 async fn compare_and_profiles(run: &mut Run, cx: &mut AsyncApp) {
@@ -1177,12 +1421,7 @@ async fn leave(run: &mut Run, cx: &mut AsyncApp, folder: &Path, stem: &str, fact
     })
     .await;
     run.check("persistence: reopening the folder reads the edit back", reread, "");
-    let cached = run
-        .wait(cx, 20, |a, cx| {
-            let l = a.library.read(cx);
-            l.photos.iter().all(crate::library::PhotoRecord::indexed) && a.browse.order().iter().all(|id| l.record(id).is_some_and(|r| r.film.is_some() && l.picture(id).is_some_and(|p| p.film == r.film)))
-        })
-        .await;
+    let cached = run.wait(cx, 20, film_thumbnails_ready).await;
     run.check("library: reopening shows the cached film thumbnails", cached, "");
 }
 

@@ -34,11 +34,18 @@ pub struct Pin {
     pub selected: bool,
 }
 
+#[derive(Clone)]
+pub struct ObjectDot {
+    pub at: Pt,
+    pub positive: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Scene {
     pub radials: Vec<RadialDraw>,
     pub linears: Vec<LinearDraw>,
     pub pins: Vec<Pin>,
+    pub dots: Vec<ObjectDot>,
     pub grips: Vec<Grip>,
 }
 
@@ -87,6 +94,14 @@ pub fn build_scene(masks: &[Mask], active: Option<u32>, space: &ViewSpace) -> Sc
             match &c.shape {
                 Shape::Radial(r) if selected => radial_draw(space, &c.shape, r, mask.id, component, &mut scene),
                 Shape::Linear { .. } if selected => linear_draw(space, &c.shape, mask.id, component, &mut scene),
+                Shape::Object { hint, exclude, .. } if selected => {
+                    for at in space.to_view(hint) {
+                        scene.dots.push(ObjectDot { at, positive: true });
+                    }
+                    for at in space.to_view(exclude) {
+                        scene.dots.push(ObjectDot { at, positive: false });
+                    }
+                }
                 _ => {}
             }
             if let Some(norm) = pin_point(&c.shape) {

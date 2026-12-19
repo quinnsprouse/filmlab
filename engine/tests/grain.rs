@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use filmlab_engine::core::{Engine, export_plan, probe, read_sidecar};
+use filmlab_engine::core::{Engine, PhotoState, export_plan, probe, read_sidecar};
 use serde_json::{Value, json};
 
 const IDENTITY_CUBE: &str = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
@@ -134,4 +134,49 @@ fn a_smaller_stills_render_shows_the_larger_one_scaled_down() {
     let scaled = sd(&boxed(&grain_of(&large, &large_plain), large.width, 4));
     let rendered = sd(&grain_of(&small, &small_plain));
     assert!((rendered / scaled - 1.0).abs() < 0.2, "the 400 px render's grain sd {rendered:.3} against the 1600 px one area-resampled {scaled:.3}");
+}
+
+#[test]
+fn physical_grain_follows_the_source_through_renames_and_export() {
+    let photo = read(&fixture("lightcraft-golden.png"));
+    let facts = |name, bytes: &[u8]| {
+        let probed: Value = serde_json::from_str(&probe(name, bytes).unwrap()).unwrap();
+        probed["facts"].to_string()
+    };
+    let original = facts("frame.png", &photo);
+    let renamed = facts("copy.png", &photo);
+    let mut engine = Engine::new();
+    engine.load("frame", &original, &photo, 640).unwrap();
+    engine.load_vec("copy", &renamed, photo, 0).unwrap();
+    let state = PhotoState::default();
+    let film = |grain| json!({"physical": {"stock":"trix400", "grain": grain, "autoPrint": false, "lensCharacter": 0.0, "depthSculpt": 0.0}});
+    let render = |engine: &mut Engine, key, grain| {
+        let view = json!({"maxW": 640, "maxH": 427, "stages": "loupe", "film": film(grain)});
+        engine.render_develop(key, &state.settings, &view.to_string()).unwrap().rgba
+    };
+    let first = render(&mut engine, "frame", 1.0);
+    let clean = render(&mut engine, "frame", 0.0);
+    assert!(first == render(&mut engine, "frame", 1.0), "grain changed after a slider round trip");
+    assert!(first == render(&mut engine, "copy", 1.0), "the filename or decode path changed the grain");
+
+    let mut exporter = Engine::new();
+    exporter.insert("export", engine.decoded("frame").unwrap());
+    let options = json!({"format": "png"}).to_string();
+    let state = serde_json::to_string(&state).unwrap();
+    let png = exporter.export("export", &original, &state, &options, &film(1.0).to_string()).unwrap();
+    let print = picture(&png);
+    assert_eq!(print.rgb.len() * 4, first.len());
+    assert!(first.as_chunks::<4>().0.iter().zip(print.rgb).all(|(px, rgb)| rgb == [0, 1, 2].map(|c| f64::from(px[c]))));
+
+    engine.load_vec("frame", &facts("frame.png", &png), png, 0).unwrap();
+    let second = render(&mut engine, "frame", 1.0);
+    let second_clean = render(&mut engine, "frame", 0.0);
+    let residual = |a: &[u8], b: &[u8]| -> Vec<f64> {
+        a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).map(|(a, b)| f64::from(a[1]) - f64::from(b[1])).collect()
+    };
+    let a = residual(&first, &clean);
+    let b = residual(&second, &second_clean);
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let correlation = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
+    assert!(correlation.abs() < 0.05, "different sources shared a grain pattern, correlation {correlation}");
 }

@@ -674,6 +674,81 @@ fn grainHorizontal(@builtin(global_invocation_id) id: vec3u) {
   dst1[params.aux.y + id.y * params.dst.z + id.x] = flatten(add(add(add(0.0, sum.x), sum.y), sum.z));
 }
 
+var<workgroup> grainNoiseTile: array<f32, 2304>;
+var<workgroup> grainColX: array<f32, 768>;
+var<workgroup> grainColY: array<f32, 768>;
+var<workgroup> grainColZ: array<f32, 768>;
+var<workgroup> grainWeights: array<f32, 198>;
+
+@compute @workgroup_size(16, 16)
+fn grainFieldTiled(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(workgroup_id) wg: vec3u,
+) {
+  let r = params.radius;
+  let taps = 2u * r + 1u;
+  let tileW = 16u + 2u * r;
+  let tileH = 16u + 2u * r;
+  let baseX = bitcast<i32>(params.taps.x) + i32(wg.x * 16u);
+  let baseY = bitcast<i32>(params.taps.y) + i32(wg.y * 16u);
+  let tid = lid.y * 16u + lid.x;
+  let atH = params.aux.z;
+  let wCount = 6u * taps;
+  for (var idx = tid; idx < wCount; idx += 256u) {
+    grainWeights[idx] = tables[atH + idx];
+  }
+  let total = tileW * tileH;
+  for (var idx = tid; idx < total; idx += 256u) {
+    let cx = idx % tileW;
+    let cy = idx / tileW;
+    grainNoiseTile[cy * 48u + cx] = white(baseX + i32(cx), baseY + i32(cy), params.count);
+  }
+  workgroupBarrier();
+
+  let colTotal = 16u * tileW;
+  let vOff0 = taps;
+  let vOff1 = 3u * taps;
+  let vOff2 = 5u * taps;
+  for (var idx = tid; idx < colTotal; idx += 256u) {
+    let cy = idx / tileW;
+    let cx = idx % tileW;
+    var vx = 0.0;
+    var vy = 0.0;
+    var vz = 0.0;
+    var nAt = cy * 48u + cx;
+    for (var t = 0u; t < taps; t++) {
+      let n = grainNoiseTile[nAt];
+      vx = add(vx, mul(grainWeights[vOff0 + t], n));
+      vy = add(vy, mul(grainWeights[vOff1 + t], n));
+      vz = add(vz, mul(grainWeights[vOff2 + t], n));
+      nAt += 48u;
+    }
+    let outCol = cy * 48u + cx;
+    grainColX[outCol] = vx;
+    grainColY[outCol] = vy;
+    grainColZ[outCol] = vz;
+  }
+  workgroupBarrier();
+
+  if (outside(id)) {
+    return;
+  }
+  var sx = 0.0;
+  var sy = 0.0;
+  var sz = 0.0;
+  let hOff1 = 2u * taps;
+  let hOff2 = 4u * taps;
+  let cBase = lid.y * 48u + lid.x;
+  for (var t = 0u; t < taps; t++) {
+    let cAt = cBase + t;
+    sx = add(sx, mul(grainWeights[t], grainColX[cAt]));
+    sy = add(sy, mul(grainWeights[hOff1 + t], grainColY[cAt]));
+    sz = add(sz, mul(grainWeights[hOff2 + t], grainColZ[cAt]));
+  }
+  dst1[params.aux.y + id.y * params.dst.z + id.x] = flatten(add(add(add(0.0, sx), sy), sz));
+}
+
 @compute @workgroup_size(16, 16)
 fn softVertical(@builtin(global_invocation_id) id: vec3u) {
   if (outside(id)) {
@@ -921,7 +996,15 @@ fn readAlong(i: u32) -> vec3f {
 fn writeAlong(id: vec3u, p: vec2i, v: vec3f) {
   let i = id.y * params.dst.z + id.x;
   if ((params.flags & singleFlag) != 0u) {
-    dst1[i] = v.x;
+    if ((params.flags & addFlag) == 0u) {
+      dst1[i] = v.x;
+      return;
+    }
+    var base = 0.0;
+    if ((params.flags & accumulateFlag) != 0u) {
+      base = bitcast<f32>(taps[inside(params.taps, p.x, p.y)]);
+    }
+    dst1[i] = fma(bitcast<f32>(params.aux.w), v.x, base);
     return;
   }
   if ((params.flags & addFlag) == 0u) {

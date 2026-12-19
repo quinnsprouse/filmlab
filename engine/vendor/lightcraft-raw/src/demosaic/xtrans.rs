@@ -263,19 +263,23 @@ mod tests {
         })
     }
 
-    #[test]
-    fn fast_path_is_bit_exact() {
-        let cfa = Cfa::xtrans().shifted(1, 2);
-        let (w, h) = (37, 29);
-        let mut seed = 12345u32;
-        let data: Vec<f32> = (0..w * h)
+    fn noise(len: usize, mut seed: u32) -> Vec<f32> {
+        (0..len)
             .map(|_| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (seed >> 8) as f32 / (1u32 << 24) as f32
             })
-            .collect();
-        let m = Mosaic { w, h, data: &data, cfa: &cfa };
-        let (a, b) = (directional(&m), reference(&m));
-        assert!(a.data.iter().zip(&b.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+            .collect()
+    }
+
+    #[test]
+    fn fast_path_is_bit_exact() {
+        for (shift, (w, h)) in [((1, 2), (37, 29)), ((0, 0), (1, 1)), ((3, 1), (2, 7)), ((5, 4), (6, 6)), ((2, 3), (13, 5)), ((4, 5), (131, 97)), ((0, 1), (258, 3))] {
+            let cfa = Cfa::xtrans().shifted(shift.0, shift.1);
+            let data = noise(w * h, (w * 31 + h) as u32);
+            let m = Mosaic { w, h, data: &data, cfa: &cfa };
+            let (a, b) = (directional(&m), reference(&m));
+            assert!(a.data.iter().zip(&b.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{w}x{h} shifted {shift:?}");
+        }
     }
 }

@@ -9,6 +9,8 @@ pub enum Row {
     ToneCurve,
     VignetteStyle,
     FilmStock,
+    PhysicalPrint,
+    PhysicalCamera,
     Halation,
     Grain,
     Dust,
@@ -26,6 +28,43 @@ use Row::*;
 
 const PURPLE_HUES: (f64, f64) = (240.0, 360.0);
 const GREEN_HUES: (f64, f64) = (90.0, 210.0);
+
+pub const PHYSICAL_SECTIONS: &[Section] = &[
+    Section { id: "film", title: "Film", open: true, rows: &[FilmStock] },
+    Section { id: "phys-print", title: "Print", open: true, rows: &[PhysicalPrint] },
+    Section { id: "phys-camera", title: "Camera & Emulsion", open: false, rows: &[PhysicalCamera] },
+    Section {
+        id: "detail",
+        title: "Noise reduction",
+        open: false,
+        rows: &[
+            Slider("detail.nrLuminance", "Luminance"),
+            Slider("detail.nrDetail", "Detail"),
+            Slider("detail.nrColor", "Color noise"),
+            Slider("detail.nrColorDetail", "Color detail"),
+            Slider("detail.nrColorSmoothness", "Smoothness"),
+        ],
+    },
+    Section {
+        id: "optics",
+        title: "Optics",
+        open: false,
+        rows: &[
+            Toggle("optics", "remove_ca", "Remove chromatic aberration"),
+            Toggle("optics", "lens_profile", "Lens corrections"),
+            Slider("optics.distortion", "Distortion"),
+            Group(
+                "Defringe",
+                &[
+                    Slider("optics.defringePurple", "Purple amount"),
+                    HueRange { low: "optics.defringePurpleHueLo", high: "optics.defringePurpleHueHi", label: "Purple hue", hues: PURPLE_HUES },
+                    Slider("optics.defringeGreen", "Green amount"),
+                    HueRange { low: "optics.defringeGreenHueLo", high: "optics.defringeGreenHueHi", label: "Green hue", hues: GREEN_HUES },
+                ],
+            ),
+        ],
+    },
+];
 
 pub const SECTIONS: &[Section] = &[
     Section { id: "film", title: "Film", open: true, rows: &[FilmStock] },

@@ -1,8 +1,7 @@
 use rayon::prelude::*;
 
 use crate::grain::reflect;
-
-pub(crate) type Px = [f32; 3];
+use crate::texture::{Region, Size};
 
 /// The samples of one axis of a pyramid level held by a region: `[lo, hi)` of the level's `n` samples. A sample
 /// counts only when every input it reads lies inside its parent's span or is clamped at the level's own border, so
@@ -46,86 +45,190 @@ impl Span {
     }
 }
 
-pub(crate) struct Level {
-    pub(crate) x: Span,
-    pub(crate) y: Span,
-    pub(crate) data: Vec<Px>,
+fn accumulate<const N: usize>(pixel: &mut [f32; N], source: [f32; N], weight: f32) {
+    for (channel, value) in pixel.iter_mut().zip(source) {
+        *channel = weight.mul_add(value, *channel);
+    }
 }
 
-fn fma3(w: f32, v: Px, acc: Px) -> Px {
-    [w.mul_add(v[0], acc[0]), w.mul_add(v[1], acc[1]), w.mul_add(v[2], acc[2])]
+fn add_scaled<const N: usize>(dst: &mut [[f32; N]], source: &[[f32; N]], weight: f32) {
+    for (d, &s) in dst.as_flattened_mut().iter_mut().zip(source.as_flattened()) {
+        *d = weight.mul_add(s, *d);
+    }
 }
 
-impl Level {
-    pub(crate) fn at(&self, x: usize, y: usize) -> Px {
+#[inline]
+fn accumulate_row<const N: usize>(row: &mut [[f32; N]], source: &[[f32; N]], x: isize, origin: usize, width: usize, weight: f32) {
+    let offset = x - origin as isize;
+    let left = (-offset).clamp(0, row.len() as isize) as usize;
+    let right = (source.len() as isize - offset).clamp(0, row.len() as isize) as usize;
+    let edge = |i: usize, pixel: &mut [f32; N]| {
+        let sx = reflect(x + i as isize, width);
+        let index = sx.saturating_sub(origin).min(source.len() - 1);
+        accumulate(pixel, source[index], weight);
+    };
+    for (i, pixel) in row[..left].iter_mut().enumerate() {
+        edge(i, pixel);
+    }
+    if right > left {
+        let start = (left as isize + offset) as usize;
+        add_scaled(&mut row[left..right], &source[start..], weight);
+    }
+    for (i, pixel) in row[right..].iter_mut().enumerate() {
+        edge(right + i, pixel);
+    }
+}
+
+pub(crate) fn blur_into<const N: usize>(
+    src: &[[f32; N]],
+    src_r: Region,
+    dst: &mut [[f32; N]],
+    dst_r: Region,
+    frame: Size,
+    kernel: &[f32],
+    mix: impl Fn(f32, f32) -> f32 + Sync,
+) {
+    let radius = kernel.len() / 2;
+    let w = dst_r.w.max(1);
+    let rows = dst_r.h.div_ceil(rayon::current_num_threads()).max(kernel.len());
+    dst.par_chunks_mut(rows * w).enumerate().for_each(|(band, pixels)| {
+        let y = dst_r.y + band * rows;
+        let mut next = y.saturating_sub(radius);
+        let mut horizontal = vec![[0.0; N]; kernel.len() * w];
+        let mut vertical = vec![[0.0; N]; w];
+        for (j, row) in pixels.chunks_exact_mut(w).enumerate() {
+            let py = y + j;
+            while next <= py + radius && next < frame.h {
+                let sy = next.saturating_sub(src_r.y).min(src_r.h - 1);
+                let source = &src[sy * src_r.w..][..src_r.w];
+                let filtered = &mut horizontal[next % kernel.len() * w..][..w];
+                filtered.fill([0.0; N]);
+                for (tap, &weight) in kernel.iter().enumerate() {
+                    let x = (dst_r.x + tap) as isize - radius as isize;
+                    accumulate_row(filtered, source, x, src_r.x, frame.w, weight);
+                }
+                next += 1;
+            }
+
+            vertical.fill([0.0; N]);
+            for (tap, &weight) in kernel.iter().enumerate() {
+                let sy = reflect((py + tap) as isize - radius as isize, frame.h);
+                add_scaled(&mut vertical, &horizontal[sy % kernel.len() * w..][..w], weight);
+            }
+            for (d, &v) in row.as_flattened_mut().iter_mut().zip(vertical.as_flattened()) {
+                *d = mix(*d, v);
+            }
+        }
+    });
+}
+
+pub(crate) fn blur_separable<const N: usize>(src: &[[f32; N]], src_r: Region, dst_r: Region, frame: Size, kernel: &[f32]) -> Vec<[f32; N]> {
+    let mut out = vec![[0.0; N]; dst_r.w * dst_r.h];
+    if kernel.len() == 1 {
+        out.par_chunks_mut(dst_r.w.max(1)).enumerate().for_each(|(j, row)| {
+            let start = (dst_r.y + j - src_r.y) * src_r.w + (dst_r.x - src_r.x);
+            row.copy_from_slice(&src[start..start + dst_r.w]);
+        });
+    } else {
+        blur_into(src, src_r, &mut out, dst_r, frame, kernel, |_, pixel| pixel);
+    }
+    out
+}
+
+#[derive(Clone)]
+pub(crate) struct Level<const N: usize = 3> {
+    x: Span,
+    y: Span,
+    data: Vec<[f32; N]>,
+}
+
+impl<const N: usize> Level<N> {
+    pub(crate) fn from_region(r: Region, frame: Size, data: Vec<[f32; N]>) -> Self {
+        Self {
+            x: Span { lo: r.x, hi: r.x + r.w, n: frame.w },
+            y: Span { lo: r.y, hi: r.y + r.h, n: frame.h },
+            data,
+        }
+    }
+
+    fn region(&self) -> Region {
+        Region { x: self.x.lo, y: self.y.lo, w: self.x.len(), h: self.y.len() }
+    }
+
+    pub(crate) fn at(&self, x: usize, y: usize) -> [f32; N] {
         self.data[(y - self.y.lo) * self.x.len() + (x - self.x.lo)]
     }
 
-    fn build(x: Span, y: Span, f: impl Fn(usize, usize) -> Px + Sync) -> Level {
-        let mut data = vec![[0.0f32; 3]; x.len() * y.len()];
+    fn resample<'a>(&self, span: Span, vertical: bool, taps: impl Fn(usize) -> (isize, &'a [f32]) + Sync) -> Self {
+        let (x, y) = if vertical { (self.x, span) } else { (span, self.y) };
+        let mut data = vec![[0.0; N]; x.len() * y.len()];
         data.par_chunks_mut(x.len().max(1)).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = f(x.lo + i, y.lo + j);
+            if vertical {
+                let (start, weights) = taps(y.lo + j);
+                for (k, &weight) in weights.iter().enumerate() {
+                    let sy = reflect(start + k as isize, self.y.n) - self.y.lo;
+                    let source = &self.data[sy * x.len()..][..x.len()];
+                    add_scaled(row, source, weight);
+                }
+            } else {
+                let source = &self.data[j * self.x.len()..][..self.x.len()];
+                for (i, dst) in row.iter_mut().enumerate() {
+                    let (start, weights) = taps(x.lo + i);
+                    let offset = start - self.x.lo as isize;
+                    if offset >= 0 && offset as usize + weights.len() <= source.len() {
+                        for (&value, &weight) in source[offset as usize..].iter().zip(weights) {
+                            accumulate(dst, value, weight);
+                        }
+                    } else {
+                        for (k, &weight) in weights.iter().enumerate() {
+                            let sx = reflect(start + k as isize, self.x.n) - self.x.lo;
+                            accumulate(dst, source[sx], weight);
+                        }
+                    }
+                }
             }
         });
-        Level { x, y, data }
+        Self { x, y, data }
     }
 
-    // why: Resolve decimates each octave straight from full resolution: level sample m sits on full-resolution
-    // sample s·m and sums its 2r + 1 neighbours, reflected at the frame's edge
-    pub(crate) fn reduce(&self, w: &[f32], s: usize, vertical: bool) -> Level {
-        let r = w.len() / 2;
-        let (x, y) = if vertical { (self.x, self.y.down(s, r)) } else { (self.x.down(s, r), self.y) };
-        let n = if vertical { self.y.n } else { self.x.n };
-        Level::build(x, y, |i, j| {
-            let m = if vertical { j } else { i };
-            w.iter().enumerate().fold([0.0; 3], |acc, (t, &wt)| {
-                let k = reflect((s * m + t) as isize - r as isize, n);
-                fma3(wt, if vertical { self.at(i, k) } else { self.at(k, j) }, acc)
-            })
-        })
+    pub(crate) fn reduced(&self, weights: &[f32], scale: usize) -> Self {
+        let radius = weights.len() / 2;
+        let taps = |m| ((scale * m) as isize - radius as isize, weights);
+        self.resample(self.x.down(scale, radius), false, taps).resample(self.y.down(scale, radius), true, taps)
     }
 
-    // why: the level blur reflects half-sample symmetrically at the frame's edge (…c b a | a b c…), which Resolve's
-    // level-0 halation fits to 1e-6 where mirror, nearest or zero miss by 10–200× (scratchpad flc/hal edge charts)
-    pub(crate) fn blur(&self, g: &[f32], vertical: bool) -> Level {
-        let r = g.len() / 2;
-        let (x, y) = if vertical { (self.x, self.y.blur(r)) } else { (self.x.blur(r), self.y) };
-        let n = if vertical { self.y.n } else { self.x.n };
-        Level::build(x, y, |i, j| {
-            let m = if vertical { j } else { i };
-            g.iter().enumerate().fold([0.0; 3], |acc, (t, &wt)| {
-                let k = reflect((m + t) as isize - r as isize, n);
-                fma3(wt, if vertical { self.at(i, k) } else { self.at(k, j) }, acc)
-            })
-        })
+    pub(crate) fn blurred(&self, kernel: &[f32]) -> Self {
+        let radius = kernel.len() / 2;
+        let x = self.x.blur(radius);
+        let y = self.y.blur(radius);
+        let out = Region { x: x.lo, y: y.lo, w: x.len(), h: y.len() };
+        let frame = Size { w: x.n, h: y.n };
+        Self { x, y, data: blur_separable(&self.data, self.region(), out, frame, kernel) }
     }
 
-    // why: full-resolution sample x = s·m0 + p interpolates level samples m0 − 1 ..= m0 + 2 with the 4 weights of
-    // its phase p, reflected at the level's edge
-    pub(crate) fn expand(&self, e: &[f32], s: usize, n: usize, vertical: bool) -> Level {
-        let (x, y) = if vertical { (self.x, self.y.up(s, n)) } else { (self.x.up(s, n), self.y) };
-        let coarse = if vertical { self.y.n } else { self.x.n };
-        Level::build(x, y, |i, j| {
-            let q = if vertical { j } else { i };
-            let (m0, phase) = (q / s, q % s);
-            (0..4).fold([0.0; 3], |acc, k| {
-                let m = reflect((m0 + k) as isize - 1, coarse);
-                fma3(e[4 * phase + k], if vertical { self.at(i, m) } else { self.at(m, j) }, acc)
-            })
-        })
+    pub(crate) fn expanded(&self, weights: &[f32], scale: usize, frame: Size) -> Self {
+        let taps = |q: usize| ((q / scale) as isize - 1, &weights[4 * (q % scale)..][..4]);
+        self.resample(self.x.up(scale, frame.w), false, taps).resample(self.y.up(scale, frame.h), true, taps)
     }
 
-    /// `acc + w ∘ self` per channel over the samples both hold
-    pub(crate) fn add_into(&self, w: [f32; 3], acc: Option<&Level>) -> Level {
-        let (x, y) = match acc {
-            Some(a) => (self.x.meet(a.x), self.y.meet(a.y)),
-            None => (self.x, self.y),
+    pub(crate) fn add_into(mut self, weight: [f32; N], acc: Option<&Self>) -> Self {
+        let mix = |value: [f32; N], base: [f32; N]| std::array::from_fn(|c| weight[c].mul_add(value[c], base[c]));
+        let Some(acc) = acc else {
+            self.data.par_iter_mut().for_each(|v| *v = mix(*v, [0.0; N]));
+            return self;
         };
-        Level::build(x, y, |i, j| {
-            let base = acc.map_or([0.0; 3], |a| a.at(i, j));
-            let v = self.at(i, j);
-            [w[0].mul_add(v[0], base[0]), w[1].mul_add(v[1], base[1]), w[2].mul_add(v[2], base[2])]
-        })
+        if self.x == acc.x && self.y == acc.y {
+            self.data.par_iter_mut().zip(&acc.data).for_each(|(v, &base)| *v = mix(*v, base));
+            return self;
+        }
+        let x = self.x.meet(acc.x);
+        let y = self.y.meet(acc.y);
+        let mut data = vec![[0.0; N]; x.len() * y.len()];
+        data.par_chunks_mut(x.len().max(1)).enumerate().for_each(|(j, row)| {
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = mix(self.at(x.lo + i, y.lo + j), acc.at(x.lo + i, y.lo + j));
+            }
+        });
+        Self { x, y, data }
     }
 }

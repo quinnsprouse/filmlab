@@ -19,6 +19,10 @@ pub struct CubeLut {
 }
 
 impl CubeLut {
+    pub fn unit(size: usize, data: Vec<[f32; 3]>) -> CubeLut {
+        CubeLut { id: next_id(), size, min: [0.0; 3], max: [1.0; 3], unit: true, data }
+    }
+
     pub fn parse(text: &str) -> Result<CubeLut, String> {
         let mut size = 0usize;
         let (mut min, mut max) = ([0.0f32; 3], [1.0f32; 3]);
@@ -245,6 +249,7 @@ pub struct FilmRequest {
     pub negative: Option<String>,
     pub print: Option<String>,
     pub utility: Option<String>,
+    pub physical: Option<crate::darkroom::PhysicalRequest>,
     pub texture: bool,
     pub blur: f32,
     pub grain: Option<GrainRequest>,
@@ -255,7 +260,18 @@ pub struct FilmRequest {
 
 impl Default for FilmRequest {
     fn default() -> Self {
-        FilmRequest { negative: None, print: None, utility: None, texture: true, blur: 0.05, grain: Some(GrainRequest::default()), dust: DustRequest::default(), halation: HalationRequest::default(), auto_scan: true }
+        FilmRequest {
+            negative: None,
+            print: None,
+            utility: None,
+            physical: None,
+            texture: true,
+            blur: 0.05,
+            grain: Some(GrainRequest::default()),
+            dust: DustRequest::default(),
+            halation: HalationRequest::default(),
+            auto_scan: true,
+        }
     }
 }
 
@@ -392,6 +408,10 @@ impl LutLibrary {
 
     pub fn has(&self, id: &str) -> bool {
         self.luts.contains_key(id)
+    }
+
+    pub fn clear(&mut self) {
+        self.luts.clear();
     }
 
     fn get(&self, id: &Option<String>) -> Result<Option<Arc<CubeLut>>, String> {
@@ -608,6 +628,10 @@ impl Drop for Scene {
 }
 
 impl Scene {
+    pub fn from_rgb(w: usize, h: usize, rgb: Vec<[f32; 3]>) -> Scene {
+        Scene { id: next_id(), region: Region::whole(w, h), frame: Size { w, h }, rgb, masks: None }
+    }
+
     pub fn frame(&self) -> Size {
         self.frame
     }
@@ -729,9 +753,35 @@ impl Developer {
             return true;
         };
         let grain = Grain::new(textured.frame, &g);
-        let fields = grain.channel_fields(textured.frame, textured.region, g.seed);
-        out.par_iter_mut().zip(textured.rgb.par_iter().zip(&fields)).for_each(|(o, (c, z))| *o = toned(grain.mix.symmetric_display(*c, *z, |c| self.chain.display_of(c))));
+        grain.apply(textured.frame, textured.region, g.seed, out, |i, pixel, noise| {
+            *pixel = toned(grain.mix.symmetric_display(textured.rgb[i], noise, |c| self.chain.display_of(c)));
+        });
         true
+    }
+
+    pub fn finish_srgb8_into(
+        &self,
+        textured: &Textured,
+        scan: &Scan,
+        curves: Option<&[lightcraft_color::spline::Lut1; 3]>,
+        out: &mut [[u8; 4]],
+    ) -> bool {
+        if textured.gpu {
+            return crate::gpu::finish_srgb8_into(self, textured, scan, curves, out);
+        }
+        false
+    }
+
+    pub fn finish_srgb8_present(
+        &self,
+        textured: &Textured,
+        scan: &Scan,
+        curves: Option<&[lightcraft_color::spline::Lut1; 3]>,
+    ) -> Option<(u64, Vec<u32>)> {
+        if textured.gpu {
+            return crate::gpu::finish_srgb8_present(self, textured, scan, curves);
+        }
+        None
     }
 }
 

@@ -1,7 +1,13 @@
 # Filmlab
 
-Filmlab is a macOS photo editor that makes raw files look like film. It develops each raw with LightCraft's
-pipeline, prints it through FilmVision Pro's negative and print LUTs, and adds grain, halation and dust.
+Filmlab is a macOS photo editor that makes raw files look like film. In Develop, set **Film → Process** to
+**Physical** and choose Portra 400, Gold 200, Pro 400H, CineStill 800T, Ektachrome E100 or Tri-X 400.
+
+The physical process starts with linear light from LightCraft. It models lens scatter, exposure of the
+emulsion layers, halation, development and grain. Choose RA-4 for a print or a slide on a lightbox, or
+Noritsu or Frontier for a scan. These are approximations of film and lab processes. Film format controls
+the scale of grain and diffusion. Filmlab seeds grain from the source file's bytes. Renames and sidecar
+edits keep the same seed. Rewriting embedded metadata can change it.
 
 You open a folder and edit in place. Edits go into XMP sidecars next to the originals, and exports land in an
 `Exports` folder beside them. The interface is GPUI with Liquid Glass, and the film stage runs on the GPU
@@ -11,11 +17,11 @@ through wgpu and Metal.
 
 - macOS 26.
 - [mise](https://mise.jdx.dev), which installs the Rust and Node versions pinned in `mise.toml`.
-- FilmVision Pro installed in DaVinci Resolve, if you want film stocks.
 
-Filmlab reads stocks from `/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT/FilmVision Pro`.
-Set `FILMVISION_DIR` to read them from somewhere else. FilmVision Pro has its own license, so this repo doesn't
-include the LUTs. Without them Filmlab still develops photos, and the stock list stays empty.
+The six Physical stocks are built in. The optional **LUT** process uses FilmVision Pro installed in
+DaVinci Resolve. Filmlab reads its LUTs from
+`/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT/FilmVision Pro`. Set `FILMVISION_DIR` to
+read them from somewhere else. FilmVision Pro has its own license, so this repo doesn't include the LUTs.
 
 ## Build and run
 
@@ -35,8 +41,15 @@ cd native && cargo run --release
 same settings. Every pixel has to match. `scripts/fixtures.sh` downloads that raw from
 [raw.pixls.us](https://raw.pixls.us), where it's released as CC0, and checks its SHA-256.
 
-`native/scripts/e2e.sh <photo folder>` runs the app's built-in end-to-end script on a copy of a folder and saves
-screenshots.
+`engine/tests/darkroom.rs` checks the physical process on a real raw file. It also measures diffuse RMS
+granularity on uniform patches through a simulated 48 µm aperture at grain strength 1.0. The targets are
+17 for [Tri-X 400](https://www.kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/f4017_TriX.pdf#page=6)
+and 4 for [Pro 400H](https://asset.fujifilm.com/www/au/files/2020-09/f9ca811fa0f0b92fbaebc3547fb2c56c/films_pro-400h_datasheet_01.pdf#page=7)
+at a density of 1.0 above base and fog. [Ektachrome E100](https://www.kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4000_ektachrome_100.pdf#page=3)
+uses a target of 8 at a total visual density of 1.0.
+
+`native/scripts/e2e.sh <photo folder>` runs the app on a copy of a folder, saves screenshots and compares
+GPU and CPU renders in two successive runs. Its LUT checks need FilmVision Pro.
 
 ## Profile
 
@@ -90,8 +103,8 @@ and checks that every control changes the photo.
 
 ## Layout
 
-- `engine/` wraps LightCraft and adds the film stage. `engine/vendor/` holds LightCraft crates with Filmlab's changes.
-- `native/` is the app. `native/src/film.wgsl` is the GPU film stage, and `native/src/mcp/` is the MCP server.
+- `engine/` wraps LightCraft. `engine/src/darkroom/` models the physical process and `engine/vendor/` holds the modified LightCraft crates.
+- `native/` is the app. `native/src/film.wgsl` and `native/src/darkroom.wgsl` run the film stage on the GPU. `native/src/mcp/` is the MCP server.
 - `scripts/` holds the check, the fixture download and the hook setup.
 
 `engine/` and `native/` are separate Cargo workspaces with their own lockfiles. Run cargo inside the one you're

@@ -7,7 +7,7 @@ use gpui_kit::{App, RenderImage};
 use crate::cache;
 
 /// How many bytes of decoded thumbnails stay in memory (and as many again in the GPU's image atlas) while off screen.
-const KEPT_BYTES: usize = 64 << 20;
+const KEPT_BYTES: usize = 128 << 20;
 
 /// A decoded thumbnail: the film render of one look, or the camera's embedded preview until that render is ready.
 #[derive(Clone)]
@@ -64,6 +64,16 @@ impl Picture {
     fn bytes(&self) -> usize {
         self.image.as_bytes(0).map_or(0, <[u8]>::len)
     }
+
+    pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let size = self.image.size(0);
+        let (width, height) = (u32::try_from(size.width.0).ok()?, u32::try_from(size.height.0).ok()?);
+        let mut rgba = self.image.as_bytes(0)?.to_vec();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Some((width, height, rgba))
+    }
 }
 
 impl Pictures {
@@ -105,14 +115,44 @@ impl Pictures {
     }
 
     fn evict(&mut self, cx: &mut App) {
+        self.trim(KEPT_BYTES, cx);
+    }
+
+    pub fn trim(&mut self, max_bytes: usize, cx: &mut App) {
+        if max_bytes == 0 {
+            for (_, gone) in self.kept.drain() {
+                cx.drop_image(gone.picture.image, None);
+            }
+            return;
+        }
         let mut held: usize = self.kept.values().map(|k| k.picture.bytes()).sum();
-        while held > KEPT_BYTES {
-            let Some(oldest) = self.kept.iter().filter(|(_, k)| k.seen < self.frame).min_by_key(|(_, k)| k.seen).map(|(id, _)| id.clone()) else { break };
-            if let Some(gone) = self.kept.remove(&oldest) {
+        if held <= max_bytes {
+            return;
+        }
+        let mut evictable: Vec<(u64, String)> = self
+            .kept
+            .iter()
+            .filter(|(_, k)| k.seen < self.frame)
+            .map(|(id, k)| (k.seen, id.clone()))
+            .collect();
+        evictable.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, id) in evictable {
+            if held <= max_bytes {
+                break;
+            }
+            if let Some(gone) = self.kept.remove(&id) {
                 held -= gone.picture.bytes();
                 cx.drop_image(gone.picture.image, None);
             }
         }
+    }
+
+    pub fn remove(&mut self, id: &str, cx: &mut App) {
+        if let Some(gone) = self.kept.remove(id) {
+            cx.drop_image(gone.picture.image, None);
+        }
+        self.wanted.retain(|w| w != id);
+        self.wanted_now.remove(id);
     }
 
     pub fn clear(&mut self, cx: &mut App) {

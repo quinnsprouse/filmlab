@@ -6,9 +6,12 @@ use serde_json::{Map, Value, json};
 
 use super::app::strip;
 use super::look::{self, Pick, Shot};
-use super::{Answer, Output, args, curve, edit, scopes};
+use super::mask_inspect::{self, ANALYSIS, Drawn};
+use super::{Answer, Output, args, curve, edit, mask_author, scopes};
 use crate::film::FilmSettings;
+use crate::masks::visualize::MaskInspectView;
 use crate::mcp::session::{Edit, Held, Hub, NO_PHOTO};
+use crate::settings::Settings;
 use crate::ui::driver::Driver;
 
 /// The colour difference (CIE76 ΔE) at which a pixel counts as changed: well under what the eye notices side by
@@ -16,6 +19,11 @@ use crate::ui::driver::Driver;
 const CHANGED: f64 = 1.0;
 const GRID: usize = 4;
 const STATES: &str = "from and to take a history step, \"previous\", \"current\", \"before\" or a snapshot name";
+/// The least change in a mask's alpha that counts as the mask moving there.
+const ALPHA_MOVED: f32 = 0.05;
+/// A mask pair's panel and heat picture long edges: each panel near 300 image tokens.
+const PAIR_EDGE: u32 = 448;
+const HEAT_EDGE: u32 = 512;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +37,23 @@ struct Compare {
     max_edge: Option<u32>,
     image: Option<String>,
     detail: Option<bool>,
+    mask: Option<u32>,
+    patch: Option<Value>,
+    channel: Option<String>,
+    overlay: Option<String>,
+    focus: Option<String>,
+    format: Option<String>,
+}
+
+impl Compare {
+    fn masked(&self) -> bool {
+        self.mask.is_some() || self.patch.is_some()
+    }
+
+    /// The first argument given that only a mask comparison reads.
+    fn mask_only(&self) -> Option<&'static str> {
+        [("channel", self.channel.is_some()), ("overlay", self.overlay.is_some()), ("focus", self.focus.is_some()), ("format", self.format.is_some())].into_iter().find(|(_, given)| *given).map(|(name, _)| name)
+    }
 }
 
 #[derive(Clone)]
@@ -56,11 +81,11 @@ fn state(v: &Value) -> Result<State, String> {
 /// The held photo's edit as the comparison needs it.
 struct Now {
     id: String,
-    settings: Value,
+    settings: Settings,
     film: Option<FilmSettings>,
-    before: Option<Value>,
+    before: Option<Settings>,
     facts: Option<Value>,
-    steps: Vec<(String, Value, Option<FilmSettings>)>,
+    steps: Vec<(String, Settings, Option<FilmSettings>)>,
     cursor: usize,
 }
 
@@ -68,11 +93,11 @@ impl Now {
     fn of(e: &Edit<'_>) -> Now {
         Now {
             id: e.id.to_string(),
-            settings: e.settings.clone(),
+            settings: e.current.clone(),
             film: e.film.cloned(),
-            before: e.before.clone(),
+            before: e.opened.cloned(),
             facts: e.facts.cloned(),
-            steps: e.history.iter().map(|s| (s.label.clone(), s.settings.to_value(), s.film.clone())).collect(),
+            steps: e.history.iter().map(|s| (s.label.clone(), s.settings.clone(), s.film.clone())).collect(),
             cursor: e.cursor,
         }
     }
@@ -88,16 +113,23 @@ struct Side {
 fn side(state: State, now: &Now, driver: &Driver, cx: &mut AsyncApp) -> Result<Side, String> {
     let step = |i: usize| {
         let (label, settings, film) = now.steps.get(i).ok_or_else(|| format!("no step {i}; steps are 0..{}", now.steps.len().saturating_sub(1)))?;
-        Ok::<Side, String>(Side { name: format!("step {i}: {label}"), settings: settings.clone(), film: film.clone() })
+        Ok::<Side, String>(Side { name: format!("step {i}: {label}"), settings: settings.to_value(), film: film.clone() })
     };
     match state {
         State::Step(i) => step(i),
-        State::Current => Ok(Side { name: format!("current, step {}", now.cursor), settings: now.settings.clone(), film: now.film.clone() }),
+        State::Current => Ok(Side { name: format!("current, step {}", now.cursor), settings: now.settings.to_value(), film: now.film.clone() }),
         State::Previous if now.cursor == 0 => Err("no previous step: the photo is at step 0 (as opened); compare from \"before\" or a snapshot".into()),
         State::Previous => step(now.cursor - 1),
-        State::Before => now.before.clone().map(|settings| Side { name: "before: unedited defaults, no film".into(), settings, film: None }).ok_or_else(|| "the photo's state before editing isn't known".into()),
+        State::Before => now.before.as_ref().map(|settings| Side { name: "before: unedited defaults, no film".into(), settings: settings.to_value(), film: None }).ok_or_else(|| "the photo's state before editing isn't known".into()),
         State::Snapshot(name) => edit::snapshot(driver, cx, &now.id, &name).map(|(settings, film)| Side { name: format!("snapshot {name}"), settings, film }),
     }
+}
+
+/// The held photo's edit at `at`: a history step, "previous", "current", "before" or a snapshot.
+pub(super) fn edit_at(held: &Held, driver: &Driver, cx: &mut AsyncApp, at: &Value) -> Result<(Value, Option<FilmSettings>), String> {
+    let now = held.read(driver, cx, |e| Now::of(&e)).ok_or(NO_PHOTO)?;
+    let side = side(state(at)?, &now, driver, cx)?;
+    Ok((side.settings, side.film))
 }
 
 pub fn curve_at(held: &Held, driver: &Driver, cx: &mut AsyncApp, at: &Value) -> Result<(String, Value), String> {
@@ -331,21 +363,28 @@ struct Diff {
 
 impl Diff {
     fn of(a: &Shot, b: &Shot, moved: bool) -> Diff {
+        use rayon::prelude::*;
         let (pa, pb) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
         let width = a.width as usize;
         let n = pa.len().max(1) as f64;
-        let (lab_a, lab_b): (Vec<[f64; 3]>, Vec<[f64; 3]>) = pa.iter().zip(pb).map(|(x, y)| (look::lab(x), look::lab(y))).unzip();
-        let de: Vec<f64> = lab_a.iter().zip(&lab_b).map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()).collect();
-        let mut sorted = de.clone();
-        sorted.sort_by(f64::total_cmp);
-        let identical = pa.iter().zip(pb).all(|(x, y)| x[..3] == y[..3]);
-        let max_channel = pa.iter().zip(pb).flat_map(|(x, y)| (0..3).map(move |k| x[k].abs_diff(y[k]))).max().unwrap_or(0);
-        let moved_px: Vec<f64> = sorted.iter().copied().filter(|d| *d >= CHANGED).collect();
-        let changed = moved_px.len() as f64 / n * 100.0;
-        let (luma_a, luma_b): (Vec<f64>, Vec<f64>) = pa.iter().zip(pb).map(|(x, y)| (look::luma(x), look::luma(y))).unzip();
-        let drift = luma_a.iter().zip(&luma_b).map(|(x, y)| (y - x).abs()).sum::<f64>() / n;
-        let (ma, mb) = (look::measure(a), look::measure(b));
-        let neutral = Neutral::of(&lab_a, &lab_b);
+        let labs = |px: &[[u8; 4]]| px.par_iter().map(look::lab).collect::<Vec<_>>();
+        let lumas = |px: &[[u8; 4]]| px.par_iter().map(look::luma).collect::<Vec<_>>();
+        let ((lab_a, lab_b), (luma_a, luma_b)) = rayon::join(|| rayon::join(|| labs(pa), || labs(pb)), || rayon::join(|| lumas(pa), || lumas(pb)));
+        let de: Vec<f64> = lab_a.par_iter().zip(&lab_b).map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()).collect();
+        let (identical, max_channel) = pa
+            .par_iter()
+            .zip(pb)
+            .map(|(x, y)| (x[..3] == y[..3], (0..3).map(|k| x[k].abs_diff(y[k])).max().unwrap_or(0)))
+            .reduce(|| (true, 0), |(same_a, most_a), (same_b, most_b)| (same_a && same_b, most_a.max(most_b)));
+        let mut moved_px: Vec<f64> = de.par_iter().copied().filter(|d| *d >= CHANGED).collect();
+        let changed_count = moved_px.len();
+        let changed = changed_count as f64 / n * 100.0;
+        let [strength] = look::percentiles(&mut moved_px, [0.95]);
+        let mut ranked = de.clone();
+        let [de50, de95, de99] = look::percentiles(&mut ranked, [0.5, 0.95, 0.99]);
+        let de_max = de.par_iter().copied().reduce(|| 0.0, f64::max);
+        let drift = luma_a.par_iter().zip(&luma_b).map(|(x, y)| (y - x).abs()).sum::<f64>() / n;
+        let ((ma, mb), neutral) = rayon::join(|| rayon::join(|| look::measure_precomputed(a, &luma_a, &lab_a), || look::measure_precomputed(b, &luma_b, &lab_b)), || Neutral::of(&lab_a, &lab_b));
         let shift = json!({
             "luma": delta(&ma["luma"], &mb["luma"]),
             "clip%": delta(&ma["clip%"], &mb["clip%"]),
@@ -353,20 +392,23 @@ impl Diff {
             "chroma": delta(&ma["chroma"], &mb["chroma"]),
             "neutral": {"a": look::round(neutral.a, 2), "b": look::round(neutral.b, 2), "share%": look::round(neutral.share, 1)},
         });
-        let (bbox, grid) = extent(&de, width);
+        let ((bbox, grid), ((saturation_a, saturation_b), (texture_a, texture_b))) = rayon::join(
+            || extent(&de, width),
+            || rayon::join(|| rayon::join(|| saturation(&lab_a), || saturation(&lab_b)), || rayon::join(|| scopes::texture(&luma_a, width), || scopes::texture(&luma_b, width))),
+        );
         let (warmth, magenta) = neutral.cast(&shift["lab_mean"]);
         let signals = Signals {
             brightness: shift["luma"]["mean"].as_f64().unwrap_or(0.0),
             contrast: look::round(spread(&mb) - spread(&ma), 3),
             warmth,
             magenta,
-            saturation: percent(saturation(&lab_a), saturation(&lab_b)),
-            detail: percent(scopes::texture(&luma_a, width), scopes::texture(&luma_b, width)),
+            saturation: percent(saturation_a, saturation_b),
+            detail: percent(texture_a, texture_b),
             changed,
             area: bbox.map_or(0.0, |[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0)),
-            strength: look::percentile(&moved_px, 0.95),
+            strength,
         };
-        let summary = match (moved, identical, moved_px.is_empty()) {
+        let summary = match (moved, identical, changed_count == 0) {
             (false, true, _) => vec!["identical"],
             (false, false, true) => vec!["no visible change"],
             (false, false, false) => signals.words(),
@@ -378,8 +420,8 @@ impl Diff {
             "identical": identical,
             "geometry_changed": moved,
             "changed%": look::round(changed, 3),
-            "changed_px": moved_px.len(),
-            "dE": {"mean": look::round(de.iter().sum::<f64>() / n, 2), "p50": look::round(look::percentile(&sorted, 0.5), 2), "p95": look::round(look::percentile(&sorted, 0.95), 2), "max": look::round(sorted.last().copied().unwrap_or(0.0), 2), "changed_p95": look::round(signals.strength, 2)},
+            "changed_px": changed_count,
+            "dE": {"mean": look::round(de.par_iter().sum::<f64>() / n, 2), "p50": look::round(de50, 2), "p95": look::round(de95, 2), "max": look::round(de_max, 2), "changed_p95": look::round(signals.strength, 2)},
             "max_channel": max_channel,
             "shift": shift,
             "contrast": signals.contrast,
@@ -397,7 +439,7 @@ impl Diff {
             was: ma,
             now: mb,
             detail,
-            scale: look::percentile(&sorted, 0.99).max(2.0 * CHANGED),
+            scale: de99.max(2.0 * CHANGED),
             de,
         }
     }
@@ -459,8 +501,226 @@ fn diff(a: &Shot, b: &Shot, picture: Picture, moved: bool, detail: bool, lossles
     (stats, image)
 }
 
+/// A mask's alpha (0-1) from its white-on-black render, or none where the state has no such mask.
+fn alpha(shot: Option<&Shot>, len: usize) -> Vec<f32> {
+    shot.map_or_else(|| vec![0.0; len], |s| s.rgba.as_chunks::<4>().0.iter().map(|p| f32::from(p[0]) / 255.0).collect())
+}
+
+/// How a mask's alpha moved from `a` to `b`: the share of the frame it gained and lost, and the box around both.
+fn alpha_moved(a: &[f32], b: &[f32], width: usize) -> Value {
+    let n = a.len().max(1) as f64;
+    let (mut added, mut removed) = (0usize, 0usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+        let d = q - p;
+        if d.abs() < ALPHA_MOVED {
+            continue;
+        }
+        if d > 0.0 {
+            added += 1;
+        } else {
+            removed += 1;
+        }
+        let (x, y) = (i % width.max(1), i / width.max(1));
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+    }
+    let height = (a.len() / width.max(1)).max(1) as f64;
+    let w = width.max(1) as f64;
+    let bbox = (x0 != usize::MAX).then(|| [x0 as f64 / w, y0 as f64 / height, x1 as f64 / w, y1 as f64 / height]);
+    json!({"added_pct": look::round(added as f64 / n * 100.0, 2), "removed_pct": look::round(removed as f64 / n * 100.0, 2), "bbox": mask_inspect::bbox_json(bbox)})
+}
+
+/// The box around two masks' boxes.
+fn union(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
+        (one, None) | (None, one) => one,
+    }
+}
+
+/// How a view of a mask looks where there is no mask: the photo for the overlays, black or white for the cut-outs.
+fn unmasked(photo: &Shot, how: MaskInspectView) -> Shot {
+    let rgba = photo
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| {
+            let grey = (look::luma(p) * 255.0).round() as u8;
+            match how {
+                MaskInspectView::OnBlack | MaskInspectView::Matte => [0, 0, 0, 255],
+                MaskInspectView::OnWhite => [255, 255, 255, 255],
+                MaskInspectView::RubylithBw => [grey, grey, grey, 255],
+                MaskInspectView::Rubylith | MaskInspectView::Contour => [p[0], p[1], p[2], 255],
+            }
+        })
+        .collect();
+    Shot { rgba, width: photo.width, height: photo.height }
+}
+
+/// The photo dimmed to grey with where the mask gained alpha in green and where it lost alpha in magenta.
+fn alpha_heat(photo: &Shot, a: &[f32], b: &[f32]) -> Shot {
+    let rgba = photo
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(a.iter().zip(b))
+        .flat_map(|(p, (x, y))| {
+            let base = look::luma(p) * 0.35;
+            let d = f64::from(y - x);
+            let (hue, strength) = if d >= f64::from(ALPHA_MOVED) {
+                ([0.1, 1.0, 0.75], d)
+            } else if d <= -f64::from(ALPHA_MOVED) {
+                ([1.0, 0.1, 0.65], -d)
+            } else {
+                ([0.0; 3], 0.0)
+            };
+            let t = if strength > 0.0 { (0.35 + 0.65 * strength).min(1.0) } else { 0.0 };
+            let [r, g, bl] = hue.map(|c| ((base * (1.0 - t) + c * t) * 255.0).round() as u8);
+            [r, g, bl, 255]
+        })
+        .collect();
+    Shot { rgba, width: photo.width, height: photo.height }
+}
+
+/// One state of a mask comparison: the edit, and whether mask `id` is in it.
+struct Masked {
+    settings: Value,
+    film: Option<FilmSettings>,
+    has: bool,
+}
+
+impl Masked {
+    fn of(settings: Value, film: Option<FilmSettings>, id: u32) -> Result<Masked, String> {
+        let has = mask_inspect::find_mask(&settings, id).is_ok();
+        let settings = if has { mask_inspect::showing(&settings, id, None)? } else { settings };
+        Ok(Masked { settings, film, has })
+    }
+
+    async fn matte(&self, held: &Held, driver: &Driver, cx: &mut AsyncApp, id: u32, framing: (u32, Option<[f64; 4]>)) -> Result<Option<Shot>, String> {
+        match self.has {
+            true => Ok(Some(mask_inspect::matte(held, driver, cx, &self.settings, id, framing).await?)),
+            false => Ok(None),
+        }
+    }
+
+    async fn view(&self, held: &Held, driver: &Driver, cx: &mut AsyncApp, drawn: Drawn) -> Result<Shot, String> {
+        if self.has {
+            return mask_inspect::view(held, driver, cx, (&self.settings, self.film.as_ref()), drawn).await;
+        }
+        let photo = look::render(held, driver, cx, drawn.edge, drawn.region, &Pick::Edit(&self.settings, self.film.as_ref()), true).await?;
+        Ok(unmasked(&photo, drawn.how))
+    }
+}
+
+/// `look compare` of one mask: a patch tried on the photo now (kept as a trial to look at again or make), or mask
+/// `mask` between two saved states; its alpha moved, and given `channel` grade, what that does to the photo.
+async fn compare_mask(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, p: Compare) -> Answer {
+    if p.values.is_some() || p.curve.is_some() || p.detail.is_some() {
+        return Err("compare tries values and a curve, or a mask patch, not both".into());
+    }
+    let (grade, alpha_wanted) = match p.channel.as_deref().unwrap_or("alpha") {
+        "alpha" => (false, true),
+        "grade" => (true, false),
+        "both" => (true, true),
+        other => return Err(format!("channel is alpha, grade or both, not {other}")),
+    };
+    let image = match p.image.as_deref().unwrap_or("none") {
+        "none" => None,
+        "pair" => Some(Picture::Pair),
+        "heat" => Some(Picture::Heat),
+        other => return Err(format!("a mask compare draws image pair, heat or none, not {other}")),
+    };
+    let how = p.overlay.as_deref().map(mask_inspect::inspect_view).transpose()?.unwrap_or(MaskInspectView::OnBlack);
+    if image.is_none() && (p.overlay.is_some() || p.focus.is_some() || p.format.is_some() || p.region.is_some() || p.max_edge.is_some()) {
+        return Err("overlay, focus, format, region and edge frame the picture; give image pair or heat".into());
+    }
+    if p.format.as_deref().is_some_and(|f| f != "png") {
+        return Err("a mask compare's picture is a PNG, so its edges stay exact".into());
+    }
+    let held = hub.hold(driver, cx, p.photo.as_deref()).await?;
+    let photo = held.id(driver, cx).ok_or(NO_PHOTO)?;
+    let now = look::State::now(&held, driver, cx)?;
+    let state = now.digest(&photo);
+    let (base, candidate, id, trial) = match p.patch {
+        Some(patch) => {
+            if p.from.is_some() || p.to.is_some() {
+                return Err("a patch is tried on the photo now; from and to compare saved states".into());
+            }
+            let (tried, plan) = mask_author::try_patch(&held, driver, cx, patch, &now).await?;
+            let id = p.mask.unwrap_or(plan.mask_id);
+            let candidate = Masked::of(tried.clone(), now.film.clone(), id)?;
+            let handle = mask_author::keep(hub, &photo, &state, (tried, &plan), &now);
+            (Masked::of(now.settings.clone(), now.film.clone(), id)?, candidate, id, Some(handle))
+        }
+        None => {
+            let id = p.mask.ok_or("a mask compare takes args.mask, args.patch or both")?;
+            let (from, from_film) = edit_at(&held, driver, cx, p.from.as_ref().unwrap_or(&json!("previous")))?;
+            let (to, to_film) = edit_at(&held, driver, cx, p.to.as_ref().unwrap_or(&json!("current")))?;
+            (Masked::of(from, from_film, id)?, Masked::of(to, to_film, id)?, id, None)
+        }
+    };
+    if !base.has && !candidate.has {
+        return Err(mask_inspect::find_mask(&now.settings, id).map_or_else(|e| format!("mask {id} is in neither state; {e}"), |_| format!("mask {id} is in neither state compared")));
+    }
+    if moved(&base.settings, &candidate.settings) {
+        return Err("the two states frame the photo differently (crop, rotation or lens geometry), so their masks can't be laid over each other".into());
+    }
+    let a = base.matte(&held, driver, cx, id, (ANALYSIS, None)).await?;
+    let b = candidate.matte(&held, driver, cx, id, (ANALYSIS, None)).await?;
+    let (width, len) = a.as_ref().or(b.as_ref()).map(|s| (s.width as usize, s.rgba.len() / 4)).unwrap_or_default();
+    let stats = [a.as_ref().map(mask_inspect::stats_of), b.as_ref().map(mask_inspect::stats_of)];
+    let mut out = json!({"photo": photo, "state": state, "trial": trial, "id": id});
+    if alpha_wanted {
+        let mut moved = alpha_moved(&alpha(a.as_ref(), len), &alpha(b.as_ref(), len), width);
+        moved["coverage_pct"] = json!(stats.map(|s| look::round(s.map_or(0.0, |s| s.coverage_pct), 2)));
+        out["alpha"] = moved;
+    }
+    if grade {
+        let was = look::render(&held, driver, cx, look::MEASURED, None, &Pick::Edit(&base.settings, base.film.as_ref()), true).await?;
+        let now_shot = look::render(&held, driver, cx, look::MEASURED, None, &Pick::Edit(&candidate.settings, candidate.film.as_ref()), true).await?;
+        out["grade"] = cx.background_spawn(async move { effect(&was, &now_shot, false) }).await;
+    }
+    let Some(image) = image else { return Ok(Output::json(strip(out))) };
+    let facts = held.read(driver, cx, |e| e.facts.cloned()).flatten().ok_or(NO_PHOTO)?;
+    let frame = look::frame_size(&facts, &candidate.settings, true)?;
+    let region = mask_inspect::framed(p.region, p.focus.as_deref(), union(stats[0].and_then(|s| s.bbox), stats[1].and_then(|s| s.bbox)), frame)?;
+    let (picture, framing) = match image {
+        Picture::Pair => {
+            let edge = p.max_edge.unwrap_or(PAIR_EDGE).clamp(64, 1024);
+            let drawn = Drawn { id, how, edge, region };
+            let (left, right) = (base.view(&held, driver, cx, drawn).await?, candidate.view(&held, driver, cx, drawn).await?);
+            if (left.width, left.height) != (right.width, right.height) {
+                return Err(format!("the renders came out {}x{} and {}x{}", left.width, left.height, right.width, right.height));
+            }
+            let framing = mask_inspect::placed(region, frame, &left);
+            (pair(&left, &right), framing)
+        }
+        Picture::Heat | Picture::None => {
+            let edge = p.max_edge.unwrap_or(HEAT_EDGE).clamp(64, 2048);
+            let photo_shot = look::render(&held, driver, cx, edge, region, &Pick::Edit(&candidate.settings, candidate.film.as_ref()), true).await?;
+            let (ma, mb) = (base.matte(&held, driver, cx, id, (edge, region)).await?, candidate.matte(&held, driver, cx, id, (edge, region)).await?);
+            let len = photo_shot.rgba.len() / 4;
+            let framing = mask_inspect::placed(region, frame, &photo_shot);
+            (alpha_heat(&photo_shot, &alpha(ma.as_ref(), len), &alpha(mb.as_ref(), len)), framing)
+        }
+    };
+    drop(held);
+    mask_inspect::merge(&mut out, framing);
+    out["overlay"] = json!(matches!(image, Picture::Pair).then(|| how.as_name()));
+    let png = cx.background_spawn(async move { look::png(&picture) }).await?;
+    Ok(Output::json(strip(out)).with_image(png))
+}
+
 pub async fn compare(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Value) -> Answer {
     let p: Compare = args(value)?;
+    if p.masked() {
+        return compare_mask(hub, driver, cx, p).await;
+    }
+    if let Some(name) = p.mask_only() {
+        return Err(format!("{name} is for comparing a mask; give args.mask or args.patch"));
+    }
     let picture = picture(p.image.as_deref())?;
     let to_state = p.to.as_ref().map(state).transpose()?.unwrap_or(State::Current);
     let tries = p.values.is_some() || p.curve.is_some();
@@ -532,5 +792,72 @@ pub async fn compare(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: V
     match image {
         Some(jpeg) => Ok(output.with_image(jpeg?)),
         None => Ok(output),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shot(width: u32, height: u32, paint: impl Fn(u32, u32) -> [u8; 3]) -> Shot {
+        let rgba = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| {
+            let [r, g, b] = paint(x, y);
+            [r, g, b, 255]
+        });
+        Shot { rgba: rgba.collect(), width, height }
+    }
+
+    fn sorted_percentile(values: &[f64], q: f64) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        look::percentile(&sorted, q)
+    }
+
+    #[test]
+    fn selected_percentiles_match_sorted_ones() {
+        let values: Vec<f64> = (0..10_007u64).map(|i| ((i * 7919) % 10_007) as f64 / 97.0).collect();
+        let qs = [0.0, 0.01, 0.05, 0.25, 0.5, 0.5, 0.75, 0.95, 0.99, 1.0];
+        let got = look::percentiles(&mut values.clone(), qs);
+        for (q, v) in qs.iter().zip(got) {
+            assert_eq!(v, sorted_percentile(&values, *q), "q {q}");
+        }
+        assert_eq!(look::percentiles(&mut [], [0.5]), [0.0]);
+    }
+
+    #[test]
+    fn a_diff_reads_the_same_numbers_as_sorting_every_pixel() {
+        let (w, h) = (640, 427);
+        let a = shot(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        let b = shot(w, h, |x, y| if x < w / 3 { [(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8] } else { [((x + 9) % 256) as u8, (y % 256) as u8, ((x + y + 30) % 256) as u8] });
+        let d = Diff::of(&a, &b, false);
+        let (pa, pb) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
+        let de: Vec<f64> = pa
+            .iter()
+            .zip(pb)
+            .map(|(x, y)| {
+                let (p, q) = (look::lab(x), look::lab(y));
+                ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+            })
+            .collect();
+        let moved: Vec<f64> = de.iter().copied().filter(|d| *d >= CHANGED).collect();
+        let n = de.len() as f64;
+        let mean = de.iter().sum::<f64>() / n;
+        assert!(!d.identical);
+        assert_eq!(d.de, de);
+        assert_eq!(d.detail["changed_px"], json!(moved.len()));
+        assert_eq!(d.detail["dE"]["p50"], json!(look::round(sorted_percentile(&de, 0.5), 2)));
+        assert_eq!(d.detail["dE"]["p95"], json!(look::round(sorted_percentile(&de, 0.95), 2)));
+        assert_eq!(d.detail["dE"]["max"], json!(look::round(de.iter().copied().fold(0.0, f64::max), 2)));
+        assert!((d.detail["dE"]["mean"].as_f64().unwrap_or(f64::NAN) - look::round(mean, 2)).abs() <= 0.011);
+        assert_eq!(d.strength, sorted_percentile(&moved, 0.95));
+        assert_eq!(d.scale, sorted_percentile(&de, 0.99).max(2.0 * CHANGED));
+        let luma: Vec<f64> = pb.iter().map(look::luma).collect();
+        for (name, q) in [("p1", 0.01), ("p5", 0.05), ("p50", 0.5), ("p95", 0.95), ("p99", 0.99)] {
+            assert_eq!(d.now["luma"][name], json!(sorted_percentile(&luma, q)), "{name}");
+        }
+        assert_eq!(d.now, look::measure(&b));
+        let same = Diff::of(&a, &a, false);
+        assert!(same.identical);
+        assert_eq!(same.summary, "identical");
     }
 }

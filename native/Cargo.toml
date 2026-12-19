@@ -10,13 +10,15 @@ publish = false
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
-rmcp = { version = "3.5", default-features = false, features = [
+rmcp = { version = "3.12", default-features = false, features = [
   "server",
   "transport-streamable-http-server",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 tokio-util = "0.7"
 filmlab-engine = { path = "../engine" }
+lightcraft-develop = { git = "https://github.com/storytold/lightcraft", rev = "f34c7a8a89e0d1bade0a6889185f40acecc84a9f" }
+lightcraft-segment = { git = "https://github.com/storytold/lightcraft", rev = "f34c7a8a89e0d1bade0a6889185f40acecc84a9f" }
 gpui-kit = "=0.7.3"
 block2 = "0.6"
 bytemuck = "1"
@@ -25,7 +27,9 @@ image = { version = "0.25.1", default-features = false, features = ["jpeg"] }
 libc = "0.2"
 mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
-objc2 = "0.6"
+miniz_oxide = "0.8"
+notify = "8"
+objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
@@ -74,3 +78,5 @@ lightcraft-pipeline = { path = "../engine/vendor/lightcraft-pipeline" }
 lightcraft-raw = { path = "../engine/vendor/lightcraft-raw" }
 lightcraft-raster = { path = "../engine/vendor/lightcraft-raster" }
 lightcraft-codecs = { path = "../engine/vendor/lightcraft-codecs" }
+# why: segment adds SAM 3 box prompts, 3-level click granularity, and detector-to-tracker instance refinement on top of f34c7a8
+lightcraft-segment = { path = "vendor/lightcraft-segment" }

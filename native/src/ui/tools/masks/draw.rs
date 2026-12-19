@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::*;
 
 use super::model::Pt;
@@ -27,15 +29,30 @@ struct Brush {
 pub struct Layers {
     pub scene: Scene,
     brush: Brush,
+    marquee: Option<(Pt, Pt)>,
+    matte: Option<Arc<RenderImage>>,
 }
 
 impl Layers {
     pub fn new(scene: Scene, painting: bool, erasing: bool, radius: f32, feather: f64, cursor: Option<Pt>, stroke: Vec<Pt>) -> Layers {
-        Layers { scene, brush: Brush { painting, erasing, radius, feather, cursor, stroke } }
+        Layers { scene, brush: Brush { painting, erasing, radius, feather, cursor, stroke }, marquee: None, matte: None }
+    }
+
+    pub fn with_marquee(mut self, marquee: Option<(Pt, Pt)>) -> Self {
+        self.marquee = marquee;
+        self
+    }
+
+    pub fn with_matte(mut self, matte: Option<Arc<RenderImage>>) -> Self {
+        self.matte = matte;
+        self
     }
 
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(matte) = &self.matte {
+                let _ = window.paint_image(bounds, bounds, Corners::default(), matte.clone(), 0, false);
+            }
             let origin = bounds.origin;
             for linear in &self.scene.linears {
                 paint_linear(window, origin, linear);
@@ -47,11 +64,37 @@ impl Layers {
                 let fill = if pin.selected { line_color() } else { line_color().opacity(0.5) };
                 paint_dot(window, at(origin, pin.at), 6.0, fill, theme::backdrop());
             }
+            for dot in &self.scene.dots {
+                let fill = if dot.positive { hsla(0.37, 0.72, 0.50, 1.0) } else { theme::danger() };
+                paint_dot(window, at(origin, dot.at), 5.0, fill, theme::focus());
+            }
+            if let Some((a, b)) = self.marquee {
+                paint_marquee(window, origin, a, b);
+            }
             if self.brush.painting {
                 paint_brush(window, origin, &self.brush);
             }
         });
     }
+}
+
+fn paint_marquee(window: &mut Window, origin: Point<Pixels>, a: Pt, b: Pt) {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    if (x1 - x0).hypot(y1 - y0) < 6.0 {
+        return;
+    }
+    let rect = Bounds::from_corners(at(origin, Pt::new(x0, y0)), at(origin, Pt::new(x1, y1)));
+    window.paint_quad(quad(rect, px(0.), theme::focus().opacity(0.08), px(0.), gpui_kit::transparent_black(), BorderStyle::Solid));
+    let corners = [
+        at(origin, Pt::new(x0, y0)),
+        at(origin, Pt::new(x1, y0)),
+        at(origin, Pt::new(x1, y1)),
+        at(origin, Pt::new(x0, y1)),
+    ];
+    haloed(window, &corners, true, 1.5, Some(&[px(5.), px(4.)]));
 }
 
 fn at(origin: Point<Pixels>, p: Pt) -> Point<Pixels> {
@@ -132,6 +175,7 @@ fn circle_points(center: Point<Pixels>, radius: f32) -> Vec<Point<Pixels>> {
 }
 
 fn paint_brush(window: &mut Window, origin: Point<Pixels>, brush: &Brush) {
+    let Some(cursor) = brush.cursor else { return };
     if !brush.stroke.is_empty() {
         let width = (brush.radius * 2.0).max(1.0);
         let color = if brush.erasing { line_color().opacity(0.2) } else { theme::danger().opacity(0.35) };
@@ -142,7 +186,6 @@ fn paint_brush(window: &mut Window, origin: Point<Pixels>, brush: &Brush) {
             window.paint_quad(quad(bounds, px(width / 2.0), color, px(0.), color, BorderStyle::Solid));
         }
     }
-    let Some(cursor) = brush.cursor else { return };
     let center = at(origin, cursor);
     let outer = circle_points(center, brush.radius);
     stroke_path(window, &outer, true, 3.0, halo(), None);

@@ -32,6 +32,7 @@ mod jxl;
 mod jxl_encode;
 mod other;
 mod png_codec;
+mod png_par;
 pub mod print;
 pub mod proof;
 mod psd;

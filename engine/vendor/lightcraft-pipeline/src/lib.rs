@@ -31,6 +31,7 @@ pub mod dust;
 pub mod film_hook;
 pub mod finish;
 pub mod geometry;
+pub mod libm;
 pub mod local;
 pub mod local_tone;
 pub mod lut;
@@ -39,6 +40,7 @@ pub mod optics;
 pub mod output;
 pub mod profiles;
 pub mod redeye;
+pub mod resident;
 pub mod spots;
 pub mod stop;
 pub mod tone;
@@ -56,6 +58,7 @@ use std::sync::{Arc, Mutex};
 
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
+pub use resident::{DisplayParams, SceneParams, ScenePlanes, scene_planes};
 pub use tone::ToneMap;
 
 /// A raw source's own colour model, for white balance: like Lightroom, a white balance
@@ -573,7 +576,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Src::Shared(a) => a,
     };
     let plan = plan(src_img, info, s, req);
-    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = plan;
+    let Plan { w, h, px_per_long, .. } = plan;
     let s = &*plan.settings;
 
     let shared = match (&src, cache) {
@@ -587,7 +590,13 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     // at its size), which it then takes instead of evaluating them again
     let film = film_hook::current().filter(|f| f.precomputed());
     let kept = film.as_ref().and_then(|f| f.masks()).filter(|m| masks::same_masks(m, &s.masks, w, h));
-    if film.is_some() && req.overlay == Overlay::None && (kept.is_some() || (shared.is_none() && s.masks.is_empty())) {
+    let overlay_ok = match req.overlay {
+        Overlay::None => true,
+        Overlay::AllMasks { .. } => kept.is_some(),
+        Overlay::Mask { id, .. } => kept.as_ref().is_some_and(|m| m.iter().any(|e| e.id == u32::from(id))),
+        _ => false,
+    };
+    if film.is_some() && overlay_ok && (kept.is_some() || (shared.is_none() && s.masks.is_empty())) {
         let hollow = Arc::new(Rgb32f { width: w, height: h, data: Vec::new() });
         let plane = Arc::new(Plane { width: w, height: h, data: Vec::new() });
         let mut prep = Prepared {
@@ -608,15 +617,32 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     if stop::stopped() {
         return unwanted();
     }
+    let Some(mut prep) = prepared(src_img, shared, info, req, &plan, &mut t) else { return unwanted() };
+    if stop::stopped() {
+        return unwanted();
+    }
+    finish_rendered(&mut prep, info, req, &plan, src_img, edit, &mut t)
+}
+
+pub(crate) fn prepared(
+    src_img: &Rgb32f,
+    shared: Option<(&Arc<Rgb32f>, &StageCache)>,
+    info: &SourceInfo,
+    req: &RenderRequest,
+    plan: &Plan<'_>,
+    t: &mut Option<std::time::Instant>,
+) -> Option<Prepared> {
+    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
+    let s = &*plan.settings;
     let cached = shared.and_then(|(a, c)| c.get(a, geo));
     // (an `Option` so an uncached render can move the buffer on below)
     let mut sampled = Some(match &cached {
         Some(e) => e.sampled.clone(),
         None => Arc::new(frame.sample(src_img, w, h)),
     });
-    lap("sample", &mut t);
+    lap("sample", t);
     if stop::stopped() {
-        return unwanted();
+        return None;
     }
 
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
@@ -629,14 +655,14 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                 (Some(_), Some(a)) => a.par_copy(),
                 _ => sampled.take().map(Arc::unwrap_or_clone).unwrap_or_else(|| frame.sample(src_img, w, h)),
             };
-            lin_cpu(&mut img, info, &plan);
+            lin_cpu(&mut img, info, plan);
             local::denoise(&mut img, s, detail_scale);
             Arc::new(img)
         }
     };
-    lap("wb/spots/nr", &mut t);
+    lap("wb/spots/nr", t);
     if stop::stopped() {
-        return unwanted();
+        return None;
     }
     let mut planes = match cached.map(|e| e.planes) {
         Some(p) if p.key == lin_key => p,
@@ -651,16 +677,13 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
-    lap("prepare", &mut t);
+    lap("prepare", t);
     if let (Some((a, c)), Some(sampled)) = (shared, sampled) {
         c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), planes });
     } else {
         drop(lin);
     }
-    if stop::stopped() {
-        return unwanted();
-    }
-    finish_rendered(&mut prep, info, req, &plan, src_img, edit, &mut t)
+    Some(prep)
 }
 
 fn unwanted() -> Rendered {
@@ -774,7 +797,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
 fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> {
     let m = o.mask(&plan.settings)?;
     if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-        return Some(e.alpha.clone());
+        return Some(e.alpha());
     }
     let ev = plan.settings.light.exposure as f32;
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
@@ -790,7 +813,7 @@ fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Ve
     let mut out = Vec::new();
     for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-            out.push(e.alpha.clone());
+            out.push(e.alpha());
         } else {
             out.push(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()));
         }

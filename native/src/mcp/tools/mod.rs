@@ -7,8 +7,11 @@ mod effect;
 mod export;
 mod fit;
 mod guide;
+mod jpeg;
 mod library;
 pub mod look;
+mod mask_author;
+mod mask_inspect;
 mod paste;
 mod scopes;
 mod surface;
@@ -17,6 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::{AsyncApp, Task};
 use rmcp::model::{Tool, ToolAnnotations};
@@ -71,49 +75,49 @@ struct Spec {
 }
 
 // why: the tool list is sent to the model on every turn, so there are few tools, descriptions are short and schemas
-// carry only what an agent needs often; the arguments of rare operations live behind `guide schema`, and each
+// carry only the routing an agent needs often; the arguments of rare operations live behind `guide schema`, and each
 // operation checks its own arguments before it does anything
 const SPECS: &[Spec] = &[
     Spec {
         name: "guide",
         kind: Kind::Read,
-        description: "How to work with Filmlab (read workflow first), control ids, stocks, metrics, and the arguments of rare operations: topic schema, filter photos.list, view, command.mask...",
-        schema: r#"{"type":"object","properties":{"topic":{"enum":["workflow","film","controls","curves","masks","crop","metrics","schema"]},"filter":{"type":"string"}},"required":["topic"]}"#,
+        description: "The develop skill's text by topic, for clients that can't read skill:// resources; plus live catalogs: controls, film stocks, schema.",
+        schema: r#"{"type":"object","properties":{"topic":{"enum":["workflow","film","controls","curves","masks","crop","metrics","batch","schema"]},"filter":{"type":"string"}},"required":["topic"]}"#,
     },
     Spec {
         name: "status",
         kind: Kind::Read,
-        description: "The app (part app, the default), or a photo's edit with its state digest (state), every control (controls), history or snapshots. photo defaults to the open one.",
+        description: "The app, or a photo's edit: state digest, controls, history or snapshots.",
         schema: r#"{"type":"object","properties":{"part":{"enum":["app","state","controls","history","snapshots"]},"photo":{"type":"string"}}}"#,
     },
     Spec {
         name: "photos",
         kind: Kind::Act,
-        description: "The library: open a folder, list photos, flag/rate, open one in the window, export (never overwrites). args: guide schema photos.<action>.",
+        description: "The library: open a folder, list, flag, open in the window, export. args: guide schema photos.<action>.",
         schema: r#"{"type":"object","properties":{"action":{"enum":["folder","list","flags","open","export"]},"args":{"type":"object"}},"required":["action"]}"#,
     },
     Spec {
         name: "edit",
         kind: Kind::Act,
-        description: "Change photos, one undo step each, answered with the effect: words and only the numbers that moved. values (numbers absolute, \"+0.3\" relative), curve and film together; or fit a control to a measure; or paste another photo's look (no profile); or an action. photo: id or ids, default the open one.",
-        schema: r#"{"type":"object","properties":{"photo":{"type":["string","array"],"items":{"type":"string"}},"values":{"type":"object","description":"control ids: guide controls"},"film":{"type":"object","description":"negative, print (null: off), gauge 16|35|65|120; guide schema film"},"curve":{"type":"object","description":"guide curves"},"fit":{"type":"object","properties":{"control":{"type":"string"},"measure":{"type":"string","description":"guide metrics"},"to":{"type":"number"},"like":{"type":"string"},"max_delta":{"type":"number"}},"required":["control","measure"]},"paste":{"type":"object","properties":{"from":{"type":"string"},"groups":{"type":"array","items":{"type":"string"}},"amount":{"type":"number"},"match":{"type":"array","items":{"enum":["exposure","wb"]}}}},"region":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"watch":{"type":"array","items":{"type":"string"}},"if_state":{"type":"string"},"preview":{"type":["integer","boolean"]},"label":{"type":"string"},"action":{"enum":["command","undo","redo","go_to","snapshot.save","snapshot.restore","snapshot.delete"]},"args":{"type":"object"},"request_id":{"type":"string","description":"new for each change"},"retry":{"type":"boolean","description":"resending a lost one: its answer or outcome unknown, never a second run"}}}"#,
+        description: "Change photos, one undo step each, answered with its effect. values (\"+0.3\" relative), curve, film; or fit, paste or an action (mask: guide masks). photo defaults to the open one.",
+        schema: r#"{"type":"object","properties":{"photo":{"type":["string","array"],"items":{"type":"string"}},"values":{"type":"object"},"curve":{"type":"object"},"film":{"type":"object"},"fit":{"type":"object"},"paste":{"type":"object"},"action":{"enum":["command","mask","undo","redo","go_to","snapshot.save","snapshot.restore","snapshot.delete"]},"args":{"type":"object"},"watch":{"type":"array","items":{"type":"string"}},"preview":{"type":["integer","boolean"]},"label":{"type":"string"},"if_state":{"type":"string"},"request_id":{"type":"string"}}}"#,
     },
     Spec {
         name: "look",
         kind: Kind::Read,
-        description: "See photos without changing them. preview: JPEG (several: a numbered sheet). analyze: numbers, or scopes. compare: two states diffed, heat or pair. trials: the photo now beside up to 8 alternatives. screenshot: the window. region [x0,y0,x1,y1] 0-1: that area at full detail.",
-        schema: r#"{"type":"object","properties":{"mode":{"enum":["preview","analyze","compare","trials","screenshot"]},"photo":{"type":["string","array"],"items":{"type":"string"}},"region":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"edge":{"type":"integer"},"scopes":{"type":"array","items":{"enum":["glance","zones","hues","skin","clip","tail","wave","texture","curve"]}},"from":{"type":["string","integer"],"description":"step, previous, current, before or a snapshot"},"to":{"type":["string","integer"]},"image":{"enum":["heat","pair","none","curve"]},"try":{"type":"array","items":{"type":"object","properties":{"values":{"type":"object"},"film":{"type":"object"},"curve":{"type":"object"}}}},"args":{"type":"object"}},"required":["mode"]}"#,
+        description: "See photos without changing them. compare diffs two states or tries a mask patch. region [x0,y0,x1,y1] 0-1.",
+        schema: r#"{"type":"object","properties":{"mode":{"enum":["preview","analyze","compare","trials","mask","people","depth","screenshot"]},"photo":{"type":["string","array"],"items":{"type":"string"}},"region":{"type":"array","items":{"type":"number"}},"edge":{"type":"integer"},"scopes":{"type":"array","items":{"type":"string"}},"from":{"type":["string","integer"]},"to":{"type":["string","integer"]},"image":{"enum":["heat","pair","none","curve"]},"try":{"type":"array","items":{"type":"object"}},"args":{"type":"object"}},"required":["mode"]}"#,
     },
     Spec {
         name: "view",
         kind: Kind::Set,
-        description: "Change what the window shows: mode, tool, zoom, before/after, selection. args: guide schema view.",
+        description: "What the window shows: mode, tool, zoom, before/after, selection. args: guide schema view.",
         schema: r#"{"type":"object","properties":{"args":{"type":"object"}},"required":["args"]}"#,
     },
     Spec {
         name: "profiles",
         kind: Kind::Removes,
-        description: "The user's saved looks: list and apply. Save or delete only when the user asks; to carry a look, edit paste. args: guide schema profiles.",
+        description: "The user's saved looks: list, apply; save or delete only when asked. args: guide schema profiles.",
         schema: r#"{"type":"object","properties":{"action":{"enum":["list","save","apply","delete"]},"args":{"type":"object"}},"required":["action"]}"#,
     },
 ];
@@ -203,22 +207,22 @@ async fn each(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, val
 
 /// Runs one call. Calls arrive concurrently; each operation takes the hub's locks it needs (the window for what the
 /// user sees, the photo for edits), so only calls on the same photo or on the window wait for each other.
-pub async fn run(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, mut value: Value) -> Output {
+pub async fn run(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, mut value: Value, cancel: Arc<AtomicBool>) -> Output {
     let request = value.as_object_mut().and_then(|o| Some((o.remove("request_id")?, o.remove("retry"))));
     match request {
-        Some((Value::String(id), None | Some(Value::Null))) => once(hub, driver, cx, name, value, &id, false).await,
-        Some((Value::String(id), Some(Value::Bool(retry)))) => once(hub, driver, cx, name, value, &id, retry).await,
+        Some((Value::String(id), None | Some(Value::Null))) => once(hub, driver, cx, name, value, (&id, false), cancel).await,
+        Some((Value::String(id), Some(Value::Bool(retry)))) => once(hub, driver, cx, name, value, (&id, retry), cancel).await,
         Some((Value::String(_), Some(_))) => Output::error("retry is true or false"),
         Some(_) => Output::error("request_id is a string the caller makes up, new for each change"),
         None if value.get("retry").is_some() => Output::error("retry resends a request_id; give the request_id too"),
-        None => call(hub, driver, cx, name, value).await,
+        None => call(hub, driver, cx, name, value, cancel).await,
     }
 }
 
 /// Runs a call that names itself with a request id at most once: the same request again answers with its first
 /// answer (waiting for it if it's still running), another request under the same id is refused, and a retry of an id
 /// this app doesn't know says the outcome is unknown rather than guess.
-async fn once(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, value: Value, id: &str, retry: bool) -> Output {
+async fn once(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, value: Value, (id, retry): (&str, bool), cancel: Arc<AtomicBool>) -> Output {
     let key = format!("{name}:{id}");
     let body = value.to_string();
     loop {
@@ -231,17 +235,17 @@ async fn once(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, val
         }
     }
     hub.start_request(&key, &body);
-    let out = call(hub, driver, cx, name, value).await;
+    let out = call(hub, driver, cx, name, value, cancel).await;
     hub.finish_request(&key, out.clone());
     out
 }
 
-async fn call(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, value: Value) -> Output {
+async fn call(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, name: &str, value: Value, cancel: Arc<AtomicBool>) -> Output {
     let answer = crate::profile::tool(name, async {
         match name {
             "guide" => guide::guide(driver, cx, value),
             "status" => surface::status(hub, driver, cx, value).await,
-            "photos" => surface::photos(hub, driver, cx, value).await,
+            "photos" => surface::photos(hub, driver, cx, value, cancel).await,
             "edit" => surface::edit(hub, driver, cx, value).await,
             "look" => surface::look(hub, driver, cx, value).await,
             "view" => surface::view(hub, driver, cx, value).await,
@@ -279,7 +283,33 @@ pub async fn operate(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, op: &str
         "preview" => look::preview(hub, driver, cx, value).await,
         "analyze" => look::analyze(hub, driver, cx, value).await,
         "compare" => compare::compare(hub, driver, cx, value).await,
-        "export" => export::export(driver, cx, value).await,
+        "mask_view" => mask_inspect::mask(hub, driver, cx, value).await,
+        "people" => mask_inspect::people(hub, driver, cx, value).await,
+        "depth" => mask_inspect::depth(hub, driver, cx, value).await,
+        "mask" => mask_author::edit_mask(hub, driver, cx, value).await,
+        "export" => export::export(driver, cx, value, Arc::default()).await,
         _ => Err(format!("unknown operation {op}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_schema_parses_as_an_object() {
+        for spec in SPECS {
+            let schema: Value = serde_json::from_str(spec.schema).unwrap_or_else(|e| panic!("{}: {e}", spec.name));
+            assert_eq!(schema["type"], "object", "{}", spec.name);
+        }
+        let names: Vec<String> = definitions().iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["guide", "status", "photos", "edit", "look", "view", "profiles"]);
+    }
+
+    #[test]
+    fn the_tool_list_stays_small() {
+        let tools = serde_json::to_string(&definitions()).unwrap_or_default();
+        assert!(!tools.is_empty());
+        assert!(tools.len() <= 3600, "tools/list is {} bytes", tools.len());
     }
 }

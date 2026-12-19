@@ -44,11 +44,11 @@ impl Region {
         self.w * self.h
     }
 
-    fn column(self, x: isize) -> usize {
+    pub(crate) fn column(self, x: isize) -> usize {
         x.clamp(self.x as isize, (self.x + self.w) as isize - 1) as usize - self.x
     }
 
-    fn row(self, y: isize) -> usize {
+    pub(crate) fn row(self, y: isize) -> usize {
         y.clamp(self.y as isize, (self.y + self.h) as isize - 1) as usize - self.y
     }
 }
@@ -383,13 +383,13 @@ pub fn margin(frame: Size, p: &TextureParams) -> usize {
 pub fn texture(input: Plane<[f32; 3]>, frame: Size, out: Region, p: &TextureParams) -> Vec<[f32; 3]> {
     let Some(g) = p.grain else { return detailed(input, frame, out, p) };
     let wide = out.grown(grain::defocus_radius(frame, &g), frame);
-    let focused = defocus(Plane { region: wide, data: detailed(input, frame, wide, p) }, frame, out, &g);
+    let mut focused = defocus(Plane { region: wide, data: detailed(input, frame, wide, p) }, frame, out, &g);
     if !g.grains() {
         return focused;
     }
     let grain = Grain::new(frame, &g);
-    let fields = grain.channel_fields(frame, out, g.seed);
-    focused.par_iter().zip(&fields).map(|(c, z)| grain.mix.grained(*c, *z)).collect()
+    grain.apply(frame, out, g.seed, &mut focused, |_, pixel, noise| *pixel = grain.mix.grained(*pixel, noise));
+    focused
 }
 
 // why: FilmVision's grain node defocuses the image itself, a Gaussian blur in the grain's own domain

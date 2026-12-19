@@ -302,9 +302,21 @@ fn median_row_wide(src: &[f32], out: &mut [f32], r: usize) {
 fn transpose(p: &Plane) -> Plane {
     let (w, h) = (p.width, p.height);
     let mut t = Plane::new(h, w);
-    for_rows(&mut t.data, h, |x, row| {
-        for (y, v) in row.iter_mut().enumerate() {
-            *v = p.data[y * w + x];
+    if w == 0 || h == 0 {
+        return t;
+    }
+    const TILE: usize = 64;
+    for_rows(&mut t.data, h * TILE, |bx, strip| {
+        let x0 = bx * TILE;
+        let x1 = (x0 + TILE).min(w);
+        for y0 in (0..h).step_by(TILE) {
+            let y1 = (y0 + TILE).min(h);
+            for y in y0..y1 {
+                let src = &p.data[y * w + x0..y * w + x1];
+                for (dx, &v) in src.iter().enumerate() {
+                    strip[dx * h + y] = v;
+                }
+            }
         }
     });
     t
@@ -486,6 +498,7 @@ pub(crate) struct Planes {
     pub dark: Option<(u32, Arc<Plane>, f32)>,
     /// Blurred chromaticity (local Moiré / Noise).
     pub chroma: Option<(u32, Arc<Rgb32f>)>,
+    pub masks: Vec<(u64, Arc<Plane>)>,
 }
 
 impl Planes {
@@ -493,7 +506,7 @@ impl Planes {
     /// enough for a draft: the wide blurs (base, clarity, dehaze, chromaticity). Its `key` matches
     /// no image, so only another draft takes them.
     pub fn for_other_nr(self) -> Planes {
-        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, ..self }
+        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, masks: Vec::new(), ..self }
     }
 }
 
@@ -622,9 +635,32 @@ pub(crate) fn prepare(
     planes: &mut Planes,
     mattes: Option<&masks::Mattes>,
 ) -> Prepared {
-    let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let PlaneSigmas { base: base_sigma, base_detail, clarity: clarity_sigma, texture: texture_sigma, dark: dark_sigma, chroma: chroma_sigma } =
         plane_sigmas(s, px_per_long, q);
+    let needs_log_l = base_sigma.is_some()
+        || clarity_sigma.is_some()
+        || texture_sigma.is_some()
+        || s.masks.iter().any(|m| m.visible);
+    if !needs_log_l && dark_sigma.is_none() && chroma_sigma.is_none() {
+        let empty = Arc::new(Plane { width: 0, height: 0, data: Vec::new() });
+        return Prepared {
+            img,
+            log_l: empty.clone(),
+            base: empty,
+            clarity_blur: None,
+            texture_blur: None,
+            dark: None,
+            chroma_blur: None,
+            air: 1.0,
+            masks: Arc::new(Vec::new()),
+            px_per_long,
+        };
+    }
+    let log_l = if needs_log_l {
+        planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone()
+    } else {
+        Arc::new(Plane { width: 0, height: 0, data: Vec::new() })
+    };
 
     let Planes { base: sb, clarity: sc, texture: st, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -666,7 +702,7 @@ pub(crate) fn prepare(
         None => (None, 1.0),
     };
     let ev = s.light.exposure as f32;
-    let masks = Arc::new(timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes)));
+    let masks = Arc::new(timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, &mut planes.masks)));
     Prepared { img, log_l, base, clarity_blur, texture_blur, dark, chroma_blur, air, masks, px_per_long }
 }
 

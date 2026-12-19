@@ -422,6 +422,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let (hl, sh, clar, tex, dehaze, sharpen, sharpen_mask, air, air_pre, gain, ev) =
         (*hl, *sh, *clar, *tex, *dehaze, *sharpen, *sharpen_mask, *air, *air_pre, *gain, *ev);
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
+    let gains: Vec<f32> = p.masks.iter().map(crate::masks::Evaluated::gain).collect();
     let out_to_norm = fp.out_to_norm;
     let long = fp.ow.max(fp.oh);
     let [vx, vy, vw, vh] = fp.view;
@@ -437,11 +438,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // why: the work up to the tone map (the scene colour it, or a film hook, takes) and the work after the colour
     // tools as closures, run over a row at a time, so that the colour tools take a whole row at once where no mask
     // reaches (`ColorOps::apply_row`, which vectorises); every pixel's arithmetic is as it was
+    let has_log_l = !p.log_l.data.is_empty();
     let scene = |x: usize, y: usize, l: &[f32; MASK_SUMS], raw: [f32; 3]| -> [f32; 3] {
         let i = y * w + x;
         let [l_exp, l_temp, l_tint, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, l_dehaze, _, _, l_sharp, l_noise, l_moire, l_defringe] = *l;
         let mut c = if gain == 1.0 { raw } else { raw.map(|v| v * gain) };
-        let l_pre = p.log_l.data[i];
+        let l_pre = if has_log_l { p.log_l.data[i] } else { 0.0 };
         let l0 = l_pre + ev;
 
         // --- local Moiré (and the colour part of Noise): chromaticity towards its blur
@@ -494,7 +496,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
         // --- local tone in log luminance
         let l1 = if dz != 0.0 || l_exp != 0.0 { log_lum(c) } else { l0 };
         let shift = l1 - l0;
-        let base = p.base.data[i] + ev + shift;
+        let base = if has_log_l { p.base.data[i] + ev + shift } else { 0.0 };
         let mut delta = 0.0f32;
         let (hh, ss) = (hl + l_hl, sh + l_sh);
         if hh != 0.0 || ss != 0.0 {
@@ -696,8 +698,8 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let mask_sums = |i: usize| {
         let mut l = [0.0f32; MASK_SUMS];
         let mut tint_col: Option<([f32; 3], f32)> = None;
-        for (m, t) in p.masks.iter().zip(&terms) {
-            let a = m.alpha.data[i];
+        for ((m, t), &gain) in p.masks.iter().zip(&terms).zip(&gains) {
+            let a = m.alpha_at(i, gain);
             if a <= 0.0 {
                 continue;
             }
@@ -715,16 +717,38 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // output pixels, no per-pixel call into the hook
     if let Some(film) = film.as_ref().filter(|_| capture_only) {
         use rayon::prelude::*;
-        let at = |i: usize, raw: [f32; 3]| {
-            let (x, y) = (i % w, i / w);
-            if p.masks.is_empty() { scene(x, y, &none, raw) } else { scene(x, y, &mask_sums(i).0, raw) }
-        };
-        let captured = match input {
-            Some(mut rgb) => {
-                rgb.par_iter_mut().enumerate().for_each(|(i, pixel)| *pixel = at(i, *pixel));
-                rgb
+        let simple_gain = p.masks.is_empty()
+            && !has_log_l
+            && dehaze == 0.0
+            && fp.calib.is_none()
+            && fp.shadow_tint == 0.0;
+        let captured = if simple_gain {
+            match input {
+                Some(mut rgb) => {
+                    if gain != 1.0 {
+                        rgb.par_iter_mut().for_each(|px| {
+                            px[0] *= gain;
+                            px[1] *= gain;
+                            px[2] *= gain;
+                        });
+                    }
+                    rgb
+                }
+                None if gain == 1.0 => p.img.par_copy().data,
+                None => p.img.data.par_iter().map(|px| [px[0] * gain, px[1] * gain, px[2] * gain]).collect(),
             }
-            None => (0..w * h).into_par_iter().with_min_len(1024).map(|i| at(i, p.img.data[i])).collect(),
+        } else {
+            let at = |i: usize, raw: [f32; 3]| {
+                let (x, y) = (i % w, i / w);
+                if p.masks.is_empty() { scene(x, y, &none, raw) } else { scene(x, y, &mask_sums(i).0, raw) }
+            };
+            match input {
+                Some(mut rgb) => {
+                    rgb.par_iter_mut().enumerate().for_each(|(i, pixel)| *pixel = at(i, *pixel));
+                    rgb
+                }
+                None => (0..w * h).into_par_iter().with_min_len(1024).map(|i| at(i, p.img.data[i])).collect(),
+            }
         };
         film.capture(captured, w, [vx, vy], [vw, vh]);
         return Vec::new();
@@ -732,18 +756,51 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // (Filmlab: only the part of the frame a precomputed hook holds, when it holds part: `ToneHook::part`)
     let (columns, rows) = made(fp);
     let x0 = columns.start;
+    let color_masks: Vec<(usize, f32, f32, Option<[f32; 2]>, f32)> = if precomputed && !p.masks.is_empty() {
+        p.masks
+            .iter()
+            .zip(&terms)
+            .enumerate()
+            .filter_map(|(idx, (_, t))| {
+                let tint = (t[MASK_SUMS] > 0.0).then_some([t[MASK_SUMS + 1], t[MASK_SUMS + 2]]);
+                let amt = t[MASK_SUMS + 3];
+                (t[11] != 0.0 || t[12] != 0.0 || tint.is_some()).then_some((idx, t[11], t[12], tint, amt))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut out = vec![T::default(); columns.len() * rows.len()];
     for_rows(&mut out, columns.len().max(1), |y, row| {
         let y = rows.start + y;
-        // the work up to the tone map, with each pixel's local values (what the masks add up to there)
         let mut ds: Vec<[f32; 3]> = Vec::with_capacity(row.len());
         let mut locals: Vec<(f32, f32, Option<([f32; 3], f32)>)> = Vec::new();
-        if p.masks.is_empty() {
-            match &film {
-                // why: Filmlab: a precomputed film hook hands over the row at once rather than a call per pixel
-                Some(film) if precomputed => film.tone_row(crate::film_hook::Pixel { index: y * w + x0, x: vx + x0 as f32, y: vy + y as f32, frame: [vw, vh] }, row.len(), &mut ds),
-                _ => ds.extend(columns.clone().map(|x| toned(x, y, &none))),
+        if let Some(film) = film.as_ref().filter(|_| precomputed) {
+            film.tone_row(crate::film_hook::Pixel { index: y * w + x0, x: vx + x0 as f32, y: vy + y as f32, frame: [vw, vh] }, row.len(), &mut ds);
+            if !color_masks.is_empty() {
+                locals.reserve(row.len());
+                let row_off = y * w;
+                for x in columns.clone() {
+                    let i = row_off + x;
+                    let mut l_sat = 0.0f32;
+                    let mut l_hue = 0.0f32;
+                    let mut tint_col: Option<([f32; 3], f32)> = None;
+                    for &(m_idx, sat, hue, tint, amt) in &color_masks {
+                        let a = p.masks[m_idx].alpha_at(i, gains[m_idx]);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        l_sat += a * sat;
+                        l_hue += a * hue;
+                        if let Some([c, s]) = tint {
+                            tint_col = Some(([c, s, 0.0], a * amt));
+                        }
+                    }
+                    locals.push((l_sat, l_hue, tint_col));
+                }
             }
+        } else if p.masks.is_empty() {
+            ds.extend(columns.clone().map(|x| toned(x, y, &none)));
         } else {
             locals.reserve(row.len());
             for x in columns.clone() {
@@ -878,6 +935,17 @@ pub fn srgb_lut() -> &'static [f32; SRGB_LUT_N + 1] {
         }
         t
     })
+}
+
+pub fn srgb8_encoder() -> impl Fn([f32; 3]) -> [u8; 4] {
+    let to_out = OutputSpace::Srgb.from_working();
+    let luma = OutputSpace::Srgb.luma();
+    let lut = srgb_lut();
+    move |rgb| {
+        let (mapped, _) = gamut_map(mul3(&to_out, rgb), luma);
+        let [r, g, b] = mapped.map(|v| enc(encode_srgb(lut, v)));
+        [r, g, b, 255]
+    }
 }
 
 /// Linear → sRGB-encoded (clamped to 0..1) by an interpolated table: within 2e-5 of the exact

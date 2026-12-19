@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::browse::{Filter, Sort};
+use super::browse::{BrowseFilter, Filter, Sort};
 use crate::library::{Library, PhotoRecord};
 
-pub const ROW_HEIGHT: f32 = 136.0;
+pub const GRID_STEPS: [f32; 4] = [96.0, 136.0, 200.0, 280.0];
 pub const CAPTION_GAP: f32 = 6.0;
 pub const CAPTION: f32 = 14.0;
 pub const GAP_X: f32 = 6.0;
@@ -13,12 +13,18 @@ pub const HEADER_GAP: f32 = 14.0;
 pub const SECTION_END: f32 = 28.0;
 pub const PAD_X: f32 = 16.0;
 pub const PAD_TOP: f32 = 8.0;
-pub const TILE_HEIGHT: f32 = ROW_HEIGHT + CAPTION_GAP + CAPTION;
-const ROW_PITCH: f32 = TILE_HEIGHT + GAP_Y;
 const DEFAULT_ASPECT: f32 = 1.5;
 const HEADER_GUESS: f32 = 24.0;
 const INDEXING: &str = "indexing";
 const UNDATED: &str = "undated";
+
+pub fn tile_height(row_height: f32) -> f32 {
+    row_height + CAPTION_GAP + CAPTION
+}
+
+fn row_pitch(row_height: f32) -> f32 {
+    tile_height(row_height) + GAP_Y
+}
 
 pub struct Tile {
     pub id: String,
@@ -33,18 +39,19 @@ pub struct Day {
     pub tiles: Vec<Tile>,
 }
 
-/// One day of the grid as laid out: where it starts, how tall it is, and where its tiles break into rows.
 pub struct Section<'a> {
     pub day: &'a Day,
     pub top: f32,
     pub height: f32,
     pub rows: &'a [Range<usize>],
+    pub row_height: f32,
 }
 
 struct Grouping {
     revision: u64,
-    filter: Filter,
+    filter: BrowseFilter,
     sort: Sort,
+    row_height: f32,
     days: Vec<Day>,
 }
 
@@ -53,8 +60,6 @@ struct Flow {
     rows: Vec<Vec<Range<usize>>>,
 }
 
-/// The browse grid's layout, kept until the photos, the filter, the sort or the width change, so a frame only builds
-/// the tiles it shows.
 #[derive(Default)]
 pub struct Grid {
     grouping: Option<Grouping>,
@@ -94,17 +99,79 @@ pub fn passes(filter: Filter, record: &PhotoRecord) -> bool {
     }
 }
 
-fn group(photos: &[PhotoRecord], filter: Filter, sort: Sort) -> Vec<Day> {
+pub fn stock_name(record: &PhotoRecord) -> Option<String> {
+    let film = record.state.as_ref()?.film()?;
+    if !film.is_on() {
+        return None;
+    }
+    if let Some(p) = film.physical {
+        return Some(format!("{:?}", p.stock));
+    }
+    film.negative
+        .as_deref()
+        .map(|id| id.rsplit('/').next().unwrap_or(id).to_string())
+}
+
+pub fn passes_all(filter: &BrowseFilter, record: &PhotoRecord) -> bool {
+    if !passes(filter.flag, record) {
+        return false;
+    }
+    let rating = record.state.as_ref().map_or(0, |s| s.rating);
+    if rating < filter.min_rating {
+        return false;
+    }
+    if let Some(wanted_label) = &filter.label {
+        let actual = record.state.as_ref().and_then(|s| s.label.as_deref());
+        if actual != Some(wanted_label.as_str()) {
+            return false;
+        }
+    }
+    if let Some(want_edited) = filter.edited
+        && record.is_edited() != want_edited
+    {
+        return false;
+    }
+    if let Some(wanted_stock) = &filter.stock
+        && stock_name(record).as_deref() != Some(wanted_stock.as_str())
+    {
+        return false;
+    }
+    let meta = record.probed.as_ref().map(|p| &p.facts["meta"]);
+    if let Some(wanted_cam) = &filter.camera
+        && meta.and_then(|m| m["camera"].as_str()) != Some(wanted_cam.as_str())
+    {
+        return false;
+    }
+    if let Some(wanted_lens) = &filter.lens
+        && meta.and_then(|m| m["lens"].as_str()) != Some(wanted_lens.as_str())
+    {
+        return false;
+    }
+    let q = filter.query.trim().to_lowercase();
+    if !q.is_empty() {
+        let matches_name = record.file.id.to_lowercase().contains(&q);
+        let matches_cam = meta.and_then(|m| m["camera"].as_str()).is_some_and(|c| c.to_lowercase().contains(&q));
+        let matches_lens = meta.and_then(|m| m["lens"].as_str()).is_some_and(|l| l.to_lowercase().contains(&q));
+        let matches_stock = stock_name(record).is_some_and(|s| s.to_lowercase().contains(&q));
+        let matches_date = record.probed.as_ref().and_then(|p| p.facts["captured"].as_str()).is_some_and(|d| d.to_lowercase().contains(&q));
+        if !(matches_name || matches_cam || matches_lens || matches_stock || matches_date) {
+            return false;
+        }
+    }
+    true
+}
+
+fn group(photos: &[PhotoRecord], filter: &BrowseFilter, sort: Sort, row_height: f32) -> Vec<Day> {
     let mut days: Vec<Day> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (index, record) in photos.iter().enumerate() {
-        if !passes(filter, record) {
+        if !passes_all(filter, record) {
             continue;
         }
         let facts = record.probed.as_ref().map(|p| &p.facts);
         let aspect = facts.and_then(|f| Some(f["width"].as_f64()? as f32 / f["height"].as_f64().filter(|h| *h > 0.0)? as f32)).unwrap_or(DEFAULT_ASPECT);
         let time = facts.and_then(|f| f["captured"].as_str()).and_then(|c| c.get(11..)).unwrap_or_default().to_string();
-        let tile = Tile { id: record.file.id.clone(), index: index + 1, width: (ROW_HEIGHT * aspect).round(), time };
+        let tile = Tile { id: record.file.id.clone(), index: index + 1, width: (row_height * aspect).round(), time };
         let key = day_key(record);
         match by_key.get(&key) {
             Some(at) => days[*at].tiles.push(tile),
@@ -119,13 +186,22 @@ fn group(photos: &[PhotoRecord], filter: Filter, sort: Sort) -> Vec<Day> {
     for day in &mut days {
         day.tiles.sort_by(|a, b| match sort {
             Sort::Name => photos[a.index - 1].file.name.cmp(&photos[b.index - 1].file.name),
-            _ => a.time.cmp(&b.time).then(a.index.cmp(&b.index)),
+            Sort::Rating => {
+                let ra = photos[a.index - 1].state.as_ref().map_or(0, |s| s.rating);
+                let rb = photos[b.index - 1].state.as_ref().map_or(0, |s| s.rating);
+                rb.cmp(&ra).then_with(|| a.time.cmp(&b.time)).then(a.index.cmp(&b.index))
+            }
+            Sort::Edited => {
+                let ma = photos[a.index - 1].file.modified;
+                let mb = photos[b.index - 1].file.modified;
+                mb.cmp(&ma).then(a.index.cmp(&b.index))
+            }
+            Sort::Newest | Sort::Oldest => a.time.cmp(&b.time).then(a.index.cmp(&b.index)),
         });
     }
     days
 }
 
-/// Breaks tiles into rows the way a wrapping flex row of `width` does: a tile starts a new row when it would overflow.
 fn rows_of(tiles: &[Tile], width: f32) -> Vec<Range<usize>> {
     let mut rows = Vec::new();
     let (mut start, mut line) = (0, 0.0);
@@ -144,32 +220,37 @@ fn rows_of(tiles: &[Tile], width: f32) -> Vec<Range<usize>> {
     rows
 }
 
-fn rows_height(rows: usize) -> f32 {
-    rows as f32 * ROW_PITCH - GAP_Y
+fn rows_height(rows: usize, row_height: f32) -> f32 {
+    rows as f32 * row_pitch(row_height) - GAP_Y
 }
 
-/// Where row `row` of a day's tiles starts, below that day's header.
-pub fn row_top(row: usize) -> f32 {
-    row as f32 * ROW_PITCH
+pub fn row_top(row: usize, row_height: f32) -> f32 {
+    row as f32 * row_pitch(row_height)
 }
 
 impl Grid {
-    /// Groups the photos again if the library, the filter or the sort changed since; true when it did.
-    pub fn regroup(&mut self, library: &Library, filter: Filter, sort: Sort) -> bool {
-        let revision = library.revision();
-        if self.grouping.as_ref().is_some_and(|g| g.revision == revision && g.filter == filter && g.sort == sort) {
+    pub fn regroup(&mut self, library: &Library, filter: &BrowseFilter, sort: Sort, row_height: f32) -> bool {
+        let revision = library.structure_revision();
+        if self
+            .grouping
+            .as_ref()
+            .is_some_and(|g| g.revision == revision && &g.filter == filter && g.sort == sort && (g.row_height - row_height).abs() < 0.1)
+        {
             return false;
         }
-        self.grouping = Some(Grouping { revision, filter, sort, days: group(&library.photos, filter, sort) });
+        self.grouping = Some(Grouping { revision, filter: filter.clone(), sort, row_height, days: group(&library.photos, filter, sort, row_height) });
         self.flow = None;
         true
+    }
+
+    pub fn row_height(&self) -> f32 {
+        self.grouping.as_ref().map_or(GRID_STEPS[1], |g| g.row_height)
     }
 
     pub fn days(&self) -> &[Day] {
         self.grouping.as_ref().map_or(&[], |g| &g.days)
     }
 
-    /// The photos as the grid shows them, after the filter and the sort.
     pub fn order(&self) -> Vec<String> {
         self.days().iter().flat_map(|d| d.tiles.iter().map(|t| t.id.clone())).collect()
     }
@@ -182,7 +263,6 @@ impl Grid {
         self.flow = Some(Flow { width, rows });
     }
 
-    /// The height of a day's header, once one has been laid out; a guess before.
     pub fn header(&self) -> f32 {
         self.header.unwrap_or(HEADER_GUESS)
     }
@@ -191,9 +271,9 @@ impl Grid {
         self.header.is_some()
     }
 
-    /// Learns the header's height from how tall the first day's section was laid out with `rows` rows.
     pub fn measured(&mut self, section_height: f32, rows: usize) -> bool {
-        let header = section_height - HEADER_GAP - rows_height(rows) - SECTION_END;
+        let rh = self.row_height();
+        let header = section_height - HEADER_GAP - rows_height(rows, rh) - SECTION_END;
         let changed = header > 0.0 && self.header.is_none_or(|known| (known - header).abs() > 0.25);
         if changed {
             self.header = Some(header);
@@ -204,28 +284,29 @@ impl Grid {
     pub fn sections(&self) -> Vec<Section<'_>> {
         let Some(flow) = &self.flow else { return Vec::new() };
         let header = self.header();
+        let rh = self.row_height();
         let mut top = PAD_TOP;
         self.days()
             .iter()
             .zip(&flow.rows)
             .map(|(day, rows)| {
-                let height = header + HEADER_GAP + rows_height(rows.len()) + SECTION_END;
-                let section = Section { day, top, height, rows };
+                let height = header + HEADER_GAP + rows_height(rows.len(), rh) + SECTION_END;
+                let section = Section { day, top, height, rows, row_height: rh };
                 top += height;
                 section
             })
             .collect()
     }
 
-    /// Each shown photo's tile as (top, horizontal centre) in the grid's content, for moving between rows.
     pub fn places(&self) -> HashMap<&str, (f32, f32)> {
         let mut places = HashMap::new();
+        let rh = self.row_height();
         for section in self.sections() {
             let rows_top = section.top + self.header() + HEADER_GAP;
             for (row, range) in section.rows.iter().enumerate() {
                 let mut x = 0.0;
                 for tile in &section.day.tiles[range.clone()] {
-                    places.insert(tile.id.as_str(), (rows_top + row_top(row), x + tile.width / 2.0));
+                    places.insert(tile.id.as_str(), (rows_top + row_top(row, rh), x + tile.width / 2.0));
                     x += tile.width + GAP_X;
                 }
             }
@@ -240,14 +321,14 @@ impl Section<'_> {
     }
 
     pub fn rows_height(&self) -> f32 {
-        rows_height(self.rows.len())
+        rows_height(self.rows.len(), self.row_height)
     }
 
-    /// The rows of this day that overlap `from..to` of the grid's content.
     pub fn rows_within(&self, header: f32, from: f32, to: f32) -> Range<usize> {
         let top = self.rows_top(header);
-        let first = ((from - top) / ROW_PITCH).floor().max(0.0) as usize;
-        let last = (((to - top) / ROW_PITCH).ceil().max(0.0) as usize).min(self.rows.len());
+        let pitch = row_pitch(self.row_height);
+        let first = ((from - top) / pitch).floor().max(0.0) as usize;
+        let last = (((to - top) / pitch).ceil().max(0.0) as usize).min(self.rows.len());
         first.min(last)..last
     }
 }

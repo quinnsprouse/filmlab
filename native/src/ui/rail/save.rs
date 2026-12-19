@@ -36,6 +36,10 @@ fn start(app: &mut FilmlabApp, chosen: HashSet<&'static str>, placeholder: &'sta
     cx.notify();
 }
 
+pub fn cancel(app: &mut FilmlabApp, cx: &mut Context<FilmlabApp>) {
+    close(app, cx);
+}
+
 fn close(app: &mut FilmlabApp, cx: &mut Context<FilmlabApp>) {
     app.rail.saving = None;
     cx.notify();
@@ -52,7 +56,7 @@ fn submit(app: &mut FilmlabApp, cx: &mut Context<FilmlabApp>) {
     let (Some(settings), film) = (develop.settings.clone(), develop.film.as_ref().map(|f| f.to_value())) else { return };
     if let Some(profile) = store::build(&name, &settings, groups, film) {
         app.rail.profiles.insert(0, profile);
-        store::write(&app.rail.profiles);
+        store::write_soon(&app.rail.profiles);
     }
     close(app, cx);
 }

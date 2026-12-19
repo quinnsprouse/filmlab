@@ -17,7 +17,7 @@ fn grade(args: &Map<String, Value>) -> String {
     let photo = arg(args, "photo").map_or("the photo open in Filmlab (status shows it)".to_string(), |p| format!("photo {p}"));
     let look = arg(args, "look").map_or(String::new(), |l| format!(" The look to aim for: {l}."));
     format!(
-        "Grade {photo} in Filmlab.{look} Read guide workflow first. Look at it with look preview, then work one idea at a \
+        "Grade {photo} in Filmlab.{look} Load skill://filmlab/develop/SKILL.md (or call guide workflow) first. Look at it with look preview, then work one idea at a \
          time: exposure and white balance, then the film, then local fixes with masks, editing values and film together \
          when you know both. Each edit answers with its effect, so read that rather than measuring again; use look trials \
          when choosing between options, and fit to land a number. Check faces, skies and highlights at full detail with \
@@ -29,7 +29,7 @@ fn cull(args: &Map<String, Value>) -> String {
     let folder = arg(args, "folder").map_or("the folder open in Filmlab".to_string(), |f| format!("the folder {f} (photos action folder)"));
     let keep = arg(args, "keep").map_or(String::new(), |k| format!(" Keep about {k}."));
     format!(
-        "Cull {folder}.{keep} Look at the photos a dozen at a time in contact sheets (look preview with a list of ids); \
+        "Cull {folder}.{keep} Load skill://filmlab/develop/SKILL.md (or call guide workflow) first. Look at the photos a dozen at a time in contact sheets (look preview with a list of ids); \
          look at one alone, with a region at full detail, only to check focus or eyes. Flag the best as pick and the \
          failures (missed focus, blur, closed eyes, duplicates) as reject, and rate keepers 1-5, with photos action flags. \
          Put near duplicates in a sheet together before choosing. End with photos action list (filter picks) and one line \
@@ -41,7 +41,7 @@ fn match_look(args: &Map<String, Value>) -> String {
     let source = arg(args, "source").unwrap_or("the photo open in Filmlab");
     let targets = arg(args, "targets").map_or("the other photos in the folder".to_string(), |t| format!("photos {t}"));
     format!(
-        "Carry the look of {source} to {targets} with edit paste (photo: the targets); it keeps each photo's own exposure \
+        "Load skill://filmlab/develop/SKILL.md (or call guide workflow) first. Carry the look of {source} to {targets} with edit paste (photo: the targets); it keeps each photo's own exposure \
          and white balance. Use match only for photos of the same scene and light. Don't save a profile unless the user \
          asks for one. Check them together in one contact sheet with the source, fix any that stand out, and report what \
          differed."

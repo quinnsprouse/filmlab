@@ -4,7 +4,8 @@ use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use filmlab_engine::core::{self, Facts};
+use filmlab_engine::core::{self, DevelopSettings, Facts};
+use filmlab_engine::darkroom::DepthMap;
 use gpui_kit::{AppContext, AsyncApp, Task};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,7 +16,7 @@ use crate::develop::RenderJob;
 use crate::develop::plans::PREVIEW_EDGE;
 use crate::film::{FilmSettings, render_film};
 use crate::library::ensure_luts;
-use crate::mcp::session::{Held, Hub, NO_PHOTO};
+use crate::mcp::session::{Held, Hub, NO_PHOTO, long_edge};
 use crate::settings::Settings;
 use crate::ui::driver::Driver;
 
@@ -25,7 +26,7 @@ pub struct Shot {
     pub height: u32,
 }
 
-const STAGES: &str = "mcp";
+pub const STAGES: &str = "mcp";
 
 /// The size changes are measured at: enough for tones and colour, and quick to draw.
 pub const MEASURED: u32 = 512;
@@ -40,12 +41,12 @@ pub struct State {
 impl State {
     /// The held photo's edit now.
     pub fn now(held: &Held, driver: &Driver, cx: &mut AsyncApp) -> Result<State, String> {
-        held.read(driver, cx, |e| State { settings: e.settings.clone(), film: e.film.cloned() }).ok_or_else(|| NO_PHOTO.into())
+        held.read(driver, cx, |e| State { settings: e.settings(), film: e.film.cloned() }).ok_or_else(|| NO_PHOTO.into())
     }
 
     /// The held photo as opened, without film.
     pub fn opened(held: &Held, driver: &Driver, cx: &mut AsyncApp) -> Result<State, String> {
-        held.read(driver, cx, |e| e.before.map(|settings| State { settings, film: None }))
+        held.read(driver, cx, |e| e.before().map(|settings| State { settings, film: None }))
             .flatten()
             .ok_or_else(|| "the photo's state before editing isn't known".into())
     }
@@ -71,17 +72,9 @@ impl Pick<'_> {
     fn of(before: bool) -> Pick<'static> {
         if before { Pick::Before } else { Pick::Current }
     }
-
-    pub fn onto(&self, mut job: RenderJob) -> Result<RenderJob, String> {
-        if let Pick::Edit(settings, film) = self {
-            job.settings = Settings::parse(settings)?;
-            job.film = render_film(*film);
-        }
-        Ok(job)
-    }
 }
 
-fn ordered(region: [f64; 4]) -> Result<[f64; 4], String> {
+pub(super) fn ordered(region: [f64; 4]) -> Result<[f64; 4], String> {
     if region.iter().any(|v| !(0.0..=1.0).contains(v)) {
         return Err("region is [x0, y0, x1, y1], each 0-1 of the frame".into());
     }
@@ -95,13 +88,13 @@ fn ordered(region: [f64; 4]) -> Result<[f64; 4], String> {
 
 /// The size of the photo's frame under `settings`, cropped or not.
 pub fn frame_size(facts: &Value, settings: &Value, crop: bool) -> Result<[f64; 2], String> {
-    serde_json::from_str(&core::frame_size(&facts.to_string(), &settings.to_string(), crop)?).map_err(|e| e.to_string())
+    let settings = DevelopSettings::deserialize(settings).map_err(|e| e.to_string())?;
+    sized(facts, &settings, crop)
 }
 
-/// The size of the frame `job` draws, cropped or not.
-fn job_frame(job: &RenderJob, crop: bool) -> Result<[f64; 2], String> {
-    let facts: Facts = serde_json::from_str(&job.facts.to_string()).map_err(|e| e.to_string())?;
-    let [w, h] = core::frame_size_of(&facts, &job.settings, crop);
+fn sized(facts: &Value, settings: &DevelopSettings, crop: bool) -> Result<[f64; 2], String> {
+    let facts = Facts::deserialize(facts).map_err(|e| e.to_string())?;
+    let [w, h] = core::frame_size_of(&facts, settings, crop);
     Ok([w as f64, h as f64])
 }
 
@@ -113,24 +106,50 @@ pub async fn render(held: &Held, driver: &Driver, cx: &mut AsyncApp, max_edge: u
 }
 
 pub async fn framing(held: &Held, driver: &Driver, cx: &mut AsyncApp, max_edge: u32, region: Option<[f64; 4]>, pick: &Pick<'_>, crop: bool) -> Result<(RenderJob, Value), String> {
-    let region = region.map(ordered).transpose()?;
     let before = matches!(pick, Pick::Before);
-    let probe = pick.onto(held.render_job(driver, cx, before, false).await?)?;
-    let [w, h] = job_frame(&probe, crop)?;
-    let edge = f64::from(max_edge);
-    let (view, full) = match region {
-        None => (json!({"maxW": max_edge, "maxH": max_edge, "stages": STAGES, "applyCrop": crop}), false),
-        Some([x0, y0, x1, y1]) => {
-            let (rw, rh) = ((x1 - x0) * w, (y1 - y0) * h);
-            let s = (edge / rw.max(rh)).min(1.0);
-            let (fw, fh) = ((w * s).round().max(1.0), (h * s).round().max(1.0));
-            let window = [(x0 * fw).round(), (y0 * fh).round(), (rw * s).round().max(1.0), (rh * s).round().max(1.0)];
-            let window = [window[0], window[1], window[2].min(fw - window[0]), window[3].min(fh - window[1])];
-            (json!({"maxW": fw as usize, "maxH": fh as usize, "stages": STAGES, "applyCrop": crop, "window": window.map(|v| v as usize)}), fw.max(fh) > PREVIEW_EDGE)
-        }
+    let edit = match pick {
+        Pick::Edit(settings, film) => Some((Settings::parse(settings)?, render_film(*film))),
+        _ => None,
     };
-    let job = if full && !probe.full { pick.onto(held.render_job(driver, cx, before, true).await?)? } else { probe };
+    let (view, full) = if let Some(area) = region {
+        let area = ordered(area)?;
+        let plan = |facts: &Value, settings: &Settings| {
+            let settings = edit.as_ref().map_or(settings, |(s, _)| s);
+            region_view(facts, settings, area, max_edge, crop)
+        };
+        let known = held.read(driver, cx, |photo| {
+            let settings = if before { photo.opened? } else { photo.current };
+            Some(plan(photo.facts?, settings))
+        });
+        match known.flatten() {
+            Some(view) => view?,
+            None => {
+                let ready = held.render_job(driver, cx, before, false).await?;
+                plan(&ready.facts, &ready.settings)?
+            }
+        }
+    } else {
+        (json!({"maxW": max_edge, "maxH": max_edge, "stages": STAGES, "applyCrop": crop}), false)
+    };
+    let mut job = held.render_job(driver, cx, before, full).await?;
+    if let Some((settings, film)) = edit {
+        job.settings = settings;
+        job.film = film;
+    }
     Ok((job, view))
+}
+
+fn region_view(facts: &Value, settings: &Settings, [x0, y0, x1, y1]: [f64; 4], max_edge: u32, crop: bool) -> Result<(Value, bool), String> {
+    let [w, h] = sized(facts, settings, crop)?;
+    let (rw, rh) = ((x1 - x0) * w, (y1 - y0) * h);
+    let scale = (f64::from(max_edge) / rw.max(rh)).min(1.0);
+    let full = scale * long_edge(facts) > PREVIEW_EDGE;
+    let pixels = |n: f64| (n * scale).round().max(1.0) as usize;
+    let (width, height) = (pixels(w), pixels(h));
+    let x = ((x0 * width as f64).round() as usize).min(width - 1);
+    let y = ((y0 * height as f64).round() as usize).min(height - 1);
+    let window = [x, y, pixels(rw).min(width - x), pixels(rh).min(height - y)];
+    Ok((json!({"maxW": width, "maxH": height, "stages": STAGES, "applyCrop": crop, "window": window}), full))
 }
 
 pub fn into_curve(mut view: Value) -> Value {
@@ -138,25 +157,84 @@ pub fn into_curve(mut view: Value) -> Value {
     view
 }
 
-/// The view that draws the whole frame within `max_edge`, cropped.
-pub fn whole(max_edge: u32) -> Value {
-    json!({"maxW": max_edge, "maxH": max_edge, "stages": STAGES, "applyCrop": true})
+/// Gives the photo of `job` its depth map, estimating it (or reading the cache) when the engine has none; blocks,
+/// so it runs off the main thread.
+pub(crate) fn load_depth_for_photo(job: &RenderJob) -> Result<Arc<DepthMap>, String> {
+    if let Some(found) = job.engine.lock().map_err(|e| e.to_string())?.depth(&job.key) {
+        return Ok(found);
+    }
+    if !crate::depth::can_estimate() {
+        return Err("no depth model is installed".into());
+    }
+    let (Some(path), Some(before)) = (&job.path, &job.before) else { return Err("the photo's file isn't known".into()) };
+    let decoded = job.engine.lock().map_err(|e| e.to_string())?.decoded(&job.preview_key);
+    let map = Arc::new(crate::depth::estimate_for_file(path, &job.facts.to_string(), before, decoded)?);
+    job.engine.lock().map_err(|e| e.to_string())?.set_depth(&job.key, Some(map.clone()));
+    Ok(map)
+}
+
+fn load_semantics(job: &RenderJob) -> Result<(), String> {
+    let (Some(path), Some(before)) = (&job.path, &job.before) else { return Ok(()) };
+    let decoded = {
+        let engine = job.engine.lock().map_err(|e| e.to_string())?;
+        if engine.semantics(&job.key).is_some() {
+            return Ok(());
+        }
+        engine.decoded(&job.preview_key)
+    };
+    let found = crate::semantics::estimate_for_file(path, &job.facts.to_string(), before, decoded)?;
+    job.engine.lock().map_err(|e| e.to_string())?.set_semantics(&job.key, Some(Arc::new(found)));
+    Ok(())
 }
 
 /// Draws `job` through `view` on a background thread.
 pub async fn draw(job: RenderJob, view: Value, cx: &mut AsyncApp) -> Result<Shot, String> {
+    draw_with_overlay(job, view, None, cx).await
+}
+
+/// Draws `job` through `view` with `overlay` (a mask view, see `masks::visualize`) on top, on a background thread.
+/// An overlay render is never kept by the hub, so it can't stand in for the photo itself.
+pub(crate) async fn draw_with_overlay(job: RenderJob, view: Value, overlay: Option<Value>, cx: &mut AsyncApp) -> Result<Shot, String> {
     cx.background_spawn(async move {
+        if job.settings.needs_depth(job.film.as_ref()) {
+            let _ = load_depth_for_photo(&job);
+        }
+        if job.settings.needs_semantics(job.film.as_ref()) {
+            let _ = load_semantics(&job);
+        }
         // why: the lock is taken here, outside the render pool; a pool thread waiting on it while helping a render
         // that holds it would deadlock the pool
         let mut engine = job.engine.lock().map_err(|e| e.to_string())?;
         let engine = &mut *engine;
+        let windowed = view.get("window").is_some();
+        let key = if job.is_full() && !engine.has(&job.key) && engine.has(&job.preview_key) {
+            let key = job.preview_key.as_str();
+            if let Some(d) = engine.depth(&job.key)
+                && engine.depth(key).is_none()
+            {
+                engine.set_depth(key, Some(d));
+            }
+            if let Some(found) = engine.semantics(&job.key)
+                && engine.semantics(key).is_none()
+            {
+                engine.set_semantics(key, Some(found));
+            }
+            key
+        } else {
+            job.key.as_str()
+        };
         ensure_luts(engine, job.film.as_ref())?;
         let mut view = view;
         if let Some(f) = &job.film {
             view["film"] = f.to_value();
         }
-        let frame = crate::perf::interactive(|| engine.render_develop(&job.key, &job.settings, &view.to_string()));
-        engine.forget_view(&job.key, STAGES);
+        if let Some(overlay) = overlay {
+            view["overlay"] = overlay;
+        }
+        let frame = crate::perf::interactive(|| engine.render_develop(key, &job.settings, &view.to_string()));
+        if windowed {
+            engine.forget_view(key, STAGES);
+        }
         let mut frame = frame?;
         let shot = Shot { width: frame.width(), height: frame.height(), rgba: frame.take_rgba() };
         if shot.rgba.is_empty() || shot.rgba.len() != shot.width as usize * shot.height as usize * 4 {
@@ -199,12 +277,13 @@ pub async fn input_frame(hub: &Hub, held: &Held, driver: &Driver, cx: &mut Async
 
 async fn kept(hub: &Hub, held: &Held, driver: &Driver, cx: &mut AsyncApp, state: &State, edge: u32, input: bool) -> Result<Arc<Shot>, String> {
     let id = held.id(driver, cx).ok_or(NO_PHOTO)?;
-    let job = Pick::Edit(&state.settings, state.film.as_ref()).onto(held.render_job(driver, cx, false, false).await?)?;
+    let pick = Pick::Edit(&state.settings, state.film.as_ref());
+    let (job, view) = framing(held, driver, cx, edge, None, &pick, true).await?;
     let look = look_of(&job, edge, input);
     if let Some(shot) = hub.kept(&id, look) {
         return Ok(shot);
     }
-    let view = if input { into_curve(whole(edge)) } else { whole(edge) };
+    let view = if input { into_curve(view) } else { view };
     let shot = Arc::new(draw(job, view, cx).await?);
     hub.keep(&id, look, shot.clone());
     Ok(shot)
@@ -232,12 +311,7 @@ pub async fn frames(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, ids: &[St
 }
 
 pub fn jpeg(shot: &Shot, quality: u8) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = shot.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-    let mut out = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-        .encode(&rgb, shot.width, shot.height, image::ExtendedColorType::Rgb8)
-        .map_err(|e| e.to_string())?;
-    Ok(out.into_inner())
+    super::jpeg::encode(&shot.rgba, shot.width, shot.height, quality)
 }
 
 pub fn luma(p: &[u8; 4]) -> f64 {
@@ -250,6 +324,24 @@ pub fn percentile(sorted: &[f64], q: f64) -> f64 {
     }
     let i = ((sorted.len() - 1) as f64 * q).round() as usize;
     (sorted[i] * 1000.0).round() / 1000.0
+}
+
+/// The `percentile`s at `qs` (ascending) of `values`, the same numbers `percentile` reads from them sorted, found by
+/// selection in linear time instead of a sort; reorders `values`.
+pub fn percentiles<const N: usize>(values: &mut [f64], qs: [f64; N]) -> [f64; N] {
+    let mut out = [0.0; N];
+    if values.is_empty() {
+        return out;
+    }
+    let last = values.len() - 1;
+    let mut from = 0;
+    for (slot, q) in out.iter_mut().zip(qs) {
+        let at = ((last as f64 * q).round() as usize).max(from);
+        let (_, nth, _) = values[from..].select_nth_unstable_by(at - from, f64::total_cmp);
+        *slot = (*nth * 1000.0).round() / 1000.0;
+        from = at;
+    }
+    out
 }
 
 pub fn round(v: f64, places: i32) -> f64 {
@@ -269,12 +361,12 @@ fn decoded(v: f64) -> f64 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-pub fn lab(p: &[u8; 4]) -> [f64; 3] {
-    lab_of([p[0], p[1], p[2]].map(|c| f64::from(c) / 255.0))
+fn srgb_lut() -> &'static [f64; 256] {
+    static LUT: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| decoded(i as f64 / 255.0)))
 }
 
-pub fn lab_of(encoded: [f64; 3]) -> [f64; 3] {
-    let [r, g, b] = encoded.map(decoded);
+fn lab_from_linear(r: f64, g: f64, b: f64) -> [f64; 3] {
     let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
@@ -283,38 +375,169 @@ pub fn lab_of(encoded: [f64; 3]) -> [f64; 3] {
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
 }
 
-/// Tones, clipping, colour and the cast of near-neutral pixels, from display-referred sRGB.
-pub fn measure(shot: &Shot) -> Value {
-    let px: &[[u8; 4]] = shot.rgba.as_chunks::<4>().0;
-    let n = px.len().max(1) as f64;
-    let mut l: Vec<f64> = px.iter().map(luma).collect();
-    l.sort_by(f64::total_cmp);
-    let mut bins = [0usize; 16];
-    for v in &l {
-        bins[((v * 16.0) as usize).min(15)] += 1;
+pub fn lab(p: &[u8; 4]) -> [f64; 3] {
+    let lut = srgb_lut();
+    lab_from_linear(lut[usize::from(p[0])], lut[usize::from(p[1])], lut[usize::from(p[2])])
+}
+
+pub fn lab_of(encoded: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = encoded.map(decoded);
+    lab_from_linear(r, g, b)
+}
+
+fn hist_percentile(hist: &[usize; 256], len: usize, q: f64) -> f64 {
+    if len == 0 {
+        return 0.0;
     }
-    let labs: Vec<[f64; 3]> = px.iter().map(lab).collect();
-    let mut chroma: Vec<f64> = labs.iter().map(|c| c[1].hypot(c[2])).collect();
-    chroma.sort_by(f64::total_cmp);
-    let mean = |i: usize| labs.iter().map(|c| c[i]).sum::<f64>() / n;
-    let neutral: Vec<&[f64; 3]> = labs.iter().filter(|c| c[1].hypot(c[2]) < 12.0 && (20.0..90.0).contains(&c[0])).collect();
-    let nn = neutral.len().max(1) as f64;
-    let channel = |k: usize| {
-        let mut c: Vec<f64> = px.iter().map(|p| f64::from(p[k]) / 255.0).collect();
-        c.sort_by(f64::total_cmp);
-        json!([percentile(&c, 0.01), percentile(&c, 0.5), percentile(&c, 0.99)])
-    };
+    let target = ((len - 1) as f64 * q).round() as usize;
+    let mut acc = 0usize;
+    for (v, &cnt) in hist.iter().enumerate() {
+        acc += cnt;
+        if acc > target {
+            return ((v as f64 / 255.0) * 1000.0).round() / 1000.0;
+        }
+    }
+    1.0
+}
+
+pub fn measure(shot: &Shot) -> Value {
+    use rayon::prelude::*;
+    let px: &[[u8; 4]] = shot.rgba.as_chunks::<4>().0;
+    let (l, labs): (Vec<f64>, Vec<[f64; 3]>) = rayon::join(|| px.par_iter().map(luma).collect(), || px.par_iter().map(lab).collect());
+    measure_precomputed(shot, &l, &labs)
+}
+
+const CHUNK: usize = 1 << 16;
+
+/// Sums over a frame's pixels, taken in fixed chunks across threads and added in order, so they come out the same on
+/// every run.
+fn tally<T: Send, U: Sync>(items: &[U], of: impl Fn(&[U]) -> T + Sync + Send, add: impl Fn(T, T) -> T, empty: T) -> T {
+    use rayon::prelude::*;
+    let parts: Vec<T> = items.par_chunks(CHUNK).map(of).collect();
+    parts.into_iter().fold(empty, add)
+}
+
+#[derive(Clone, Copy, Default)]
+struct LumaTally {
+    bins: [usize; 16],
+    sum: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LabTally {
+    sum: [f64; 3],
+    neutral: [f64; 2],
+    neutrals: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PixelTally {
+    hist: [[usize; 256]; 3],
+    white: usize,
+    black: usize,
+}
+
+impl LumaTally {
+    fn of(luma: &[f64]) -> LumaTally {
+        let mut t = LumaTally::default();
+        for &v in luma {
+            t.bins[((v * 16.0) as usize).min(15)] += 1;
+            t.sum += v;
+        }
+        t
+    }
+
+    fn add(mut self, o: LumaTally) -> LumaTally {
+        self.bins.iter_mut().zip(o.bins).for_each(|(a, b)| *a += b);
+        self.sum += o.sum;
+        self
+    }
+}
+
+impl LabTally {
+    fn of(labs: &[[f64; 3]]) -> LabTally {
+        let mut t = LabTally::default();
+        for c in labs {
+            t.sum[0] += c[0];
+            t.sum[1] += c[1];
+            t.sum[2] += c[2];
+            if c[1].hypot(c[2]) < 12.0 && (20.0..90.0).contains(&c[0]) {
+                t.neutral[0] += c[1];
+                t.neutral[1] += c[2];
+                t.neutrals += 1;
+            }
+        }
+        t
+    }
+
+    fn add(mut self, o: LabTally) -> LabTally {
+        self.sum.iter_mut().zip(o.sum).for_each(|(a, b)| *a += b);
+        self.neutral.iter_mut().zip(o.neutral).for_each(|(a, b)| *a += b);
+        self.neutrals += o.neutrals;
+        self
+    }
+}
+
+impl PixelTally {
+    const EMPTY: PixelTally = PixelTally { hist: [[0; 256]; 3], white: 0, black: 0 };
+
+    fn of(px: &[[u8; 4]]) -> PixelTally {
+        let mut t = PixelTally::EMPTY;
+        for p in px {
+            t.hist[0][usize::from(p[0])] += 1;
+            t.hist[1][usize::from(p[1])] += 1;
+            t.hist[2][usize::from(p[2])] += 1;
+            t.white += usize::from(p[0] >= 254 || p[1] >= 254 || p[2] >= 254);
+            t.black += usize::from(p[0] <= 1 && p[1] <= 1 && p[2] <= 1);
+        }
+        t
+    }
+
+    fn add(mut self, o: PixelTally) -> PixelTally {
+        for (mine, theirs) in self.hist.iter_mut().zip(&o.hist) {
+            mine.iter_mut().zip(theirs).for_each(|(a, b)| *a += b);
+        }
+        self.white += o.white;
+        self.black += o.black;
+        self
+    }
+}
+
+pub fn measure_precomputed(shot: &Shot, luma_in: &[f64], labs: &[[f64; 3]]) -> Value {
+    use rayon::prelude::*;
+    let px: &[[u8; 4]] = shot.rgba.as_chunks::<4>().0;
+    let count = px.len();
+    let n = count.max(1) as f64;
+    let ((luma, ([p1, p5, p25, p50, p75, p95, p99], [chroma50, chroma90])), (lab, pixels)) = rayon::join(
+        || {
+            rayon::join(
+                || tally(luma_in, LumaTally::of, LumaTally::add, LumaTally::default()),
+                || {
+                    rayon::join(
+                        || percentiles(&mut luma_in.to_vec(), [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]),
+                        || percentiles(&mut labs.par_iter().map(|c| c[1].hypot(c[2])).collect::<Vec<_>>(), [0.5, 0.9]),
+                    )
+                },
+            )
+        },
+        || rayon::join(|| tally(labs, LabTally::of, LabTally::add, LabTally::default()), || tally(px, PixelTally::of, PixelTally::add, PixelTally::EMPTY)),
+    );
+    let (bins, l_sum, lab_sum) = (luma.bins, luma.sum, lab.sum);
+    let ([neutral_a, neutral_b], neutral_n) = (lab.neutral, lab.neutrals);
+    let nn = neutral_n.max(1) as f64;
+    let (hist, white_clip, black_clip) = (pixels.hist, pixels.white, pixels.black);
+    let channel = |k: usize| json!([hist_percentile(&hist[k], count, 0.01), hist_percentile(&hist[k], count, 0.5), hist_percentile(&hist[k], count, 0.99)]);
     json!({
         "size": [shot.width, shot.height],
-        "luma": {"p1": percentile(&l, 0.01), "p5": percentile(&l, 0.05), "p25": percentile(&l, 0.25), "p50": percentile(&l, 0.5), "p75": percentile(&l, 0.75), "p95": percentile(&l, 0.95), "p99": percentile(&l, 0.99), "mean": round(l.iter().sum::<f64>() / n, 3)},
+        "luma": {"p1": p1, "p5": p5, "p25": p25, "p50": p50, "p75": p75, "p95": p95, "p99": p99, "mean": round(l_sum / n, 3)},
         "clip%": {
-            "white": round(px.iter().filter(|p| p[..3].iter().any(|&c| c >= 254)).count() as f64 / n * 100.0, 2),
-            "black": round(px.iter().filter(|p| p[..3].iter().all(|&c| c <= 1)).count() as f64 / n * 100.0, 2),
+            "white": round(white_clip as f64 / n * 100.0, 2),
+            "black": round(black_clip as f64 / n * 100.0, 2),
         },
         "rgb_p1_p50_p99": {"r": channel(0), "g": channel(1), "b": channel(2)},
-        "lab_mean": [round(mean(0), 1), round(mean(1), 1), round(mean(2), 1)],
-        "chroma": {"p50": round(percentile(&chroma, 0.5), 1), "p90": round(percentile(&chroma, 0.9), 1)},
-        "neutral_cast": {"a": round(neutral.iter().map(|c| c[1]).sum::<f64>() / nn, 2), "b": round(neutral.iter().map(|c| c[2]).sum::<f64>() / nn, 2), "share%": round(neutral.len() as f64 / n * 100.0, 1)},
+        "lab_mean": [round(lab_sum[0] / n, 1), round(lab_sum[1] / n, 1), round(lab_sum[2] / n, 1)],
+        "chroma": {"p50": round(chroma50, 1), "p90": round(chroma90, 1)},
+        "neutral_cast": {"a": round(neutral_a / nn, 2), "b": round(neutral_b / nn, 2), "share%": round(neutral_n as f64 / n * 100.0, 1)},
         "hist16%": bins.map(|b| round(b as f64 / n * 100.0, 1)),
     })
 }
@@ -457,6 +680,16 @@ struct Candidate {
 
 const MOST_TRIES: usize = 8;
 
+fn scene_order(states: &[State]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(states.len());
+    for i in 0..states.len() {
+        if !order.contains(&i) {
+            order.extend((i..states.len()).filter(|&j| states[j].settings == states[i].settings));
+        }
+    }
+    order
+}
+
 /// The photo now (cell 0) beside each alternative (cells 1 on), drawn without saving anything, with what each
 /// changes from now in words and numbers.
 async fn trials(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, p: Look) -> Answer {
@@ -499,10 +732,11 @@ async fn trials(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, p: Look) -> A
     let fitted = (cols as f64 * (CELL + GAP)).max(rows as f64 * (CELL / 1.5 + GAP)) + GAP;
     let edge = p.max_edge.map_or((fitted.round() as u32).clamp(256, 1024), |e| e.clamp(256, 2048));
     let (cw, ch) = cell(cols, rows, 1.5, edge);
-    let mut shots = Vec::new();
-    for state in &states {
-        shots.push(frame(hub, &held, driver, cx, state, cw.max(ch).ceil() as u32).await?);
+    let mut drawn: Vec<Option<Arc<Shot>>> = vec![None; states.len()];
+    for i in scene_order(&states) {
+        drawn[i] = Some(frame(hub, &held, driver, cx, &states[i], cw.max(ch).ceil() as u32).await?);
     }
+    let shots: Vec<Arc<Shot>> = drawn.into_iter().flatten().collect();
     let mut curves = Vec::new();
     for state in &states[1..] {
         curves.push(match curve::moved(&now.settings, &state.settings) {
@@ -515,9 +749,10 @@ async fn trials(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, p: Look) -> A
     let quality = p.quality.unwrap_or(80).clamp(30, 95);
     let (image, out) = cx
         .background_spawn(async move {
+            use rayon::prelude::*;
             let base = &shots[0];
             let rows: Vec<Value> = shots[1..]
-                .iter()
+                .par_iter()
                 .enumerate()
                 .map(|(i, shot)| {
                     let mut row = super::compare::effect(base, shot, false);
@@ -546,7 +781,7 @@ pub async fn preview(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: V
     let held = hub.hold(driver, cx, p.photo.as_deref()).await?;
     let shot = render(&held, driver, cx, p.max_edge.unwrap_or(768).clamp(64, 2048), p.region, &Pick::of(p.before.unwrap_or(false)), true).await?;
     let before = p.before.unwrap_or(false);
-    let frame = held.read(driver, cx, |e| e.facts.map(|f| frame_size(f, if before { e.before.as_ref().unwrap_or(&e.settings) } else { &e.settings }, true))).flatten().transpose()?;
+    let frame = held.read(driver, cx, |e| e.facts.map(|f| sized(f, if before { e.opened.unwrap_or(e.current) } else { e.current }, true))).flatten().transpose()?;
     drop(held);
     let quality = p.quality.unwrap_or(80).clamp(30, 95);
     let region = p.region.map(ordered).transpose()?;
@@ -760,7 +995,7 @@ const DIGITS: [u16; 10] = [
     0b111_101_111_001_111,
 ];
 
-fn fill(canvas: &mut [u8], width: usize, x0: usize, y0: usize, w: usize, h: usize, rgba: [u8; 4]) {
+pub(super) fn fill(canvas: &mut [u8], width: usize, x0: usize, y0: usize, w: usize, h: usize, rgba: [u8; 4]) {
     let height = canvas.len() / 4 / width.max(1);
     for y in y0..(y0 + h).min(height) {
         for x in x0..(x0 + w).min(width) {
@@ -770,7 +1005,7 @@ fn fill(canvas: &mut [u8], width: usize, x0: usize, y0: usize, w: usize, h: usiz
 }
 
 /// Writes `n` in small block digits on a dark tab at the cell's corner, so each photo can be found by its number.
-fn number(canvas: &mut [u8], width: usize, x0: usize, y0: usize, n: usize, scale: usize) {
+pub(super) fn number(canvas: &mut [u8], width: usize, x0: usize, y0: usize, n: usize, scale: usize) {
     let digits: Vec<usize> = n.to_string().bytes().map(|b| usize::from(b - b'0')).collect();
     fill(canvas, width, x0, y0, scale * (4 * digits.len() + 1), scale * 7, [0, 0, 0, 255]);
     for (i, d) in digits.iter().enumerate() {
@@ -867,4 +1102,46 @@ pub async fn analyze_many(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, val
         })
         .await;
     Ok(Output::json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(exposure: f64, film: Option<FilmSettings>) -> State {
+        State { settings: json!({"light": {"exposure": exposure}}), film }
+    }
+
+    #[test]
+    fn tries_are_drawn_once_each_grouped_by_their_develop_settings_in_asked_order() {
+        let film = Some(FilmSettings::default());
+        let states = [state(0.0, None), state(0.5, None), state(0.0, film.clone()), state(1.0, None), state(0.5, film.clone()), state(0.0, film)];
+        assert_eq!(scene_order(&states), [0, 2, 5, 1, 4, 3]);
+        let film_only: Vec<State> = (0..=MOST_TRIES).map(|_| state(0.3, Some(FilmSettings::default()))).collect();
+        assert_eq!(scene_order(&film_only), (0..=MOST_TRIES).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_frame_size_from_json_settings_matches_the_engines_string_answer() {
+        let facts = json!({"name": "a.dng", "format": "dng", "kind": "raw", "width": 3984, "height": 5977, "meta": {}});
+        let settings = serde_json::to_value(DevelopSettings::default()).expect("serializes");
+        let through_text: [f64; 2] = serde_json::from_str(&core::frame_size(&facts.to_string(), &settings.to_string(), true).expect("sizes")).expect("parses");
+        assert_eq!(frame_size(&facts, &settings, true).expect("sizes"), through_text);
+    }
+
+    #[test]
+    fn regional_proofs_choose_resolution_from_the_original_and_place_the_window_in_the_crop() {
+        let facts = json!({"name": "a.dng", "format": "dng", "kind": "raw", "width": 6000, "height": 4000, "meta": {}});
+        let rect = json!({"x0": 0.18, "y0": 0.18, "x1": 0.82, "y1": 0.82});
+        let mut settings = Settings::from(DevelopSettings::default());
+        settings.edit().crop.geometry.rect = serde_json::from_value(rect).expect("crop");
+        let region = [0.625, 0.625, 1.0, 1.0];
+        let (proof, full) = region_view(&facts, &settings, region, 828, true).expect("proof");
+        assert!(full);
+        assert_eq!(proof["window"], json!([1380, 920, 828, 552]));
+        let (small, full) = region_view(&facts, &settings, region, 414, true).expect("thumbnail");
+        assert!(!full);
+        assert_eq!(small["window"], json!([690, 460, 414, 276]));
+        assert!(!region_view(&facts, &settings, region, 828, false).expect("uncropped").1);
+    }
 }

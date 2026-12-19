@@ -43,6 +43,7 @@ mod preview;
 pub mod profile;
 mod saturation;
 pub mod semantic;
+mod sensor;
 pub mod sparse;
 pub mod spectral;
 mod tiffraw;
@@ -63,6 +64,7 @@ pub use preview::{
     embedded_preview_dynamic_range_optimized, embedded_preview_from_range,
 };
 pub use semantic::{SemanticMask, semantic_masks};
+pub use sensor::{CfaFrame, decode_cfa};
 
 use lightcraft_color::Xy;
 use lightcraft_tiff::{Tiff, TiffError};
@@ -815,19 +817,20 @@ impl RawImage {
         let mut out = vec![0f32; a.width * a.height * cpp];
         let row_len = a.width * cpp;
         use rayon::prelude::*;
-        out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
-            let base = ((a.y + y) * w + a.x) * cpp;
-            for x in 0..a.width {
-                for s in 0..cpp {
-                    let v = src(base + x * cpp + s);
-                    let b = self.black.at(x, y, s, cpp);
-                    // a NaN or infinite sample (a float DNG's, or a black level a file got wrong)
-                    // reads as black, so the demosaic and every stage after it see numbers
-                    let n = (v - b) * scale[s];
-                    row[x * cpp + s] = if n.is_finite() { n } else { 0.0 };
+        match sensor::SensorRows::single_plane(self) {
+            Some(rows) => out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| rows.fill_row(0, y, row)),
+            None => out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
+                let base = ((a.y + y) * w + a.x) * cpp;
+                for x in 0..a.width {
+                    for s in 0..cpp {
+                        let v = src(base + x * cpp + s);
+                        let b = self.black.at(x, y, s, cpp);
+                        let n = (v - b) * scale[s];
+                        row[x * cpp + s] = if n.is_finite() { n } else { 0.0 };
+                    }
                 }
-            }
-        });
+            }),
+        }
         let cfa = self.cfa.as_ref().map(|c| c.shifted(a.x, a.y));
         opcodes::apply_list(&self.opcodes.list2, &mut out, a.width, a.height, cpp, cfa.as_ref(), 1.0);
         Ok(Normalized { width: a.width, height: a.height, cpp, data: out, cfa })
@@ -836,6 +839,16 @@ impl RawImage {
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
     /// The result is camera RGB (not white balanced), white level = 1.0, not oriented.
     pub fn develop(&self, method: Method) -> Result<Rgb32f> {
+        self.validate()?;
+        if method == Method::Ahd
+            && let Some(rows) = sensor::SensorRows::bayer(self)
+        {
+            let a = self.active_area;
+            if self.opcodes.list3.is_empty() {
+                return Ok(self.stretched(demosaic::ahd::ahd_region(&rows, self.develop_crop(a.width, a.height))));
+            }
+            return Ok(self.finish_demosaiced(demosaic::ahd::ahd_region(&rows, Rect::new(0, 0, a.width, a.height))));
+        }
         let n = self.normalized()?;
         let rgb = demosaic(&n, method);
         drop(n);
@@ -849,6 +862,10 @@ impl RawImage {
         let c = self.develop_crop(rgb.width, rgb.height);
         let rgb =
             if c.x == 0 && c.y == 0 && c.width == rgb.width && c.height == rgb.height { rgb } else { rgb.into_crop(c.x, c.y, c.width, c.height) };
+        self.stretched(rgb)
+    }
+
+    fn stretched(&self, rgb: Rgb32f) -> Rgb32f {
         let h = stretched_height(rgb.height, self.pixel_aspect);
         if h == rgb.height {
             return rgb;

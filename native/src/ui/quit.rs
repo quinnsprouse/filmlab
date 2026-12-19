@@ -2,18 +2,18 @@ use gpui_kit::*;
 
 use crate::develop::Develop;
 use crate::library::Library;
+use crate::snapshots::SnapshotStore;
 
-/// Where the edits not yet on disk wait: the open photo's debounced save, and the library's sidecar writes.
 struct Unsaved {
     develop: WeakEntity<Develop>,
     library: WeakEntity<Library>,
+    snapshots: WeakEntity<SnapshotStore>,
 }
 
 impl Global for Unsaved {}
 
-/// Saves before the app or its window goes: on Quit, when the window closes, and when macOS quits the app itself.
-pub fn install(develop: &Entity<Develop>, library: &Entity<Library>, window: &Window, cx: &mut App) {
-    cx.set_global(Unsaved { develop: develop.downgrade(), library: library.downgrade() });
+pub fn install(develop: &Entity<Develop>, library: &Entity<Library>, snapshots: &Entity<SnapshotStore>, window: &Window, cx: &mut App) {
+    cx.set_global(Unsaved { develop: develop.downgrade(), library: library.downgrade(), snapshots: snapshots.downgrade() });
     window.on_window_should_close(cx, |_, cx| {
         save(cx);
         true
@@ -25,16 +25,23 @@ pub fn install(develop: &Entity<Develop>, library: &Entity<Library>, window: &Wi
     .detach();
 }
 
-/// Writes the open photo's pending edit and every sidecar not on disk yet, before returning.
 pub fn save(cx: &mut App) {
+    crate::depth::cancel_active();
+    crate::semantics::sam3::abort_inflight();
+    crate::semantics::sam3::shutdown_worker();
+    crate::preferences::flush_now();
     let Some(unsaved) = cx.try_global::<Unsaved>() else { return };
-    let (develop, library) = (unsaved.develop.upgrade(), unsaved.library.upgrade());
+    let (develop, library, snapshots) = (unsaved.develop.upgrade(), unsaved.library.upgrade(), unsaved.snapshots.upgrade());
     if let Some(develop) = develop {
         develop.update(cx, |d, cx| d.flush(cx));
     }
     if let Some(library) = library {
         library.update(cx, |l, _| l.save_now());
     }
+    if let Some(snapshots) = snapshots {
+        snapshots.read(cx).flush_now();
+    }
+    crate::files::flush_writes();
 }
 
 pub fn quit(cx: &mut App) {

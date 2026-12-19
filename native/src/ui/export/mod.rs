@@ -1,18 +1,15 @@
 pub mod run;
 mod view;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
-use filmlab_engine::core::Engine;
+use futures::StreamExt;
 use gpui_kit::{AppContext, Context, FocusHandle, Window};
 
 use crate::ui::app::{FilmlabApp, Mode};
 use run::{Choices, Job};
-
-const WORKERS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -23,6 +20,7 @@ enum Phase {
 
 pub struct State {
     open: bool,
+    more_open: bool,
     phase: Phase,
     choices: Choices,
     focus: Option<FocusHandle>,
@@ -40,6 +38,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             open: false,
+            more_open: false,
             phase: Phase::Idle,
             choices: Choices::default(),
             focus: None,
@@ -98,6 +97,39 @@ pub fn open(app: &mut FilmlabApp, window: &mut Window, cx: &mut Context<FilmlabA
     cx.notify();
 }
 
+pub fn export_previous(app: &mut FilmlabApp, window: &mut Window, cx: &mut Context<FilmlabApp>) {
+    if app.export.open {
+        return;
+    }
+    if ids(app, cx).is_empty() {
+        app.show_hud("No photos to export", None, cx);
+        return;
+    }
+    open(app, window, cx);
+    start(app, cx);
+}
+
+fn choose_destination(cx: &mut Context<FilmlabApp>) {
+    let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Export Folder".into()),
+    });
+    cx.spawn(async move |this, cx| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(dir) = paths.into_iter().next()
+        {
+            crate::preferences::remember_export_destination(&dir);
+            let _ = this.update(cx, |app, cx| {
+                app.export.choices.destination = run::Destination::Custom(dir);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
 // why: Develop exports the open photo and Browse the selection, or every photo when none is selected
 fn ids(app: &FilmlabApp, cx: &gpui_kit::App) -> Vec<String> {
     if app.mode == Mode::Develop {
@@ -148,22 +180,22 @@ fn start(app: &mut FilmlabApp, cx: &mut Context<FilmlabApp>) {
     state.finished = 0;
     state.exported.clear();
     state.errors.clear();
-    let mut queue = VecDeque::new();
+    let mut jobs = Vec::with_capacity(planned.len());
     for (id, job) in planned {
         match job {
-            Ok(job) => queue.push_back(job),
+            Ok(job) => jobs.push((id, Ok(job))),
             Err(e) => state.record(&id, Err(e)),
         }
     }
-    state.workers = WORKERS.min(queue.len());
+    state.workers = usize::from(!jobs.is_empty());
     if state.workers == 0 {
         state.phase = Phase::Done;
+        cx.notify();
+        return;
     }
-    let queue = Arc::new(Mutex::new(queue));
-    let run = Worker { token: app.export.token, cancel: app.export.cancel.clone(), choices: app.export.choices };
-    for _ in 0..app.export.workers {
-        spawn_worker(queue.clone(), run.clone(), cx);
-    }
+    let ignores = app.library.read(cx).export_ignore_handle();
+    let run = Worker { token: app.export.token, cancel: app.export.cancel.clone(), choices: app.export.choices.clone(), ignores };
+    spawn_pipeline(jobs, run, cx);
     cx.notify();
 }
 
@@ -172,43 +204,38 @@ struct Worker {
     token: u64,
     cancel: Arc<AtomicBool>,
     choices: Choices,
+    ignores: run::IgnoreHandle,
 }
 
-// why: `start` runs inside an update of the app, so a worker takes the run's token, cancel flag and choices from it
-// rather than reading the app entity again (GPUI panics on reading an entity mid-update)
-fn spawn_worker(queue: Arc<Mutex<VecDeque<Job>>>, run: Worker, cx: &mut Context<FilmlabApp>) {
-    let Worker { token, cancel, choices } = run;
+fn spawn_pipeline(jobs: Vec<(String, Result<Job, String>)>, run: Worker, cx: &mut Context<FilmlabApp>) {
+    let Worker { token, cancel, choices, ignores } = run;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, Result<PathBuf, String>)>();
+    let batch_cancel = cancel.clone();
+    cx.background_spawn(async move {
+        run::run_batch(jobs, choices, None, Some(ignores), batch_cancel, move |_id, name, result| {
+            let _ = tx.unbounded_send((name, result));
+        });
+    })
+    .detach();
     cx.spawn(async move |this, cx| {
-        let engine = Arc::new(Mutex::new(Engine::new()));
-        while !cancel.load(Ordering::Relaxed) {
-            let Some(job) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
-            let (engine, task) = (engine.clone(), job.clone());
-            let result = cx
-                .background_spawn(async move {
-                    let decoded = task.loupe().and_then(run::Loupe::decoded);
-                    let mut engine = engine.lock().map_err(|e| e.to_string())?;
-                    let engine = &mut *engine;
-                    crate::perf::initiated(|| run::export_one(engine, &task, &choices, None, decoded))
-                })
-                .await;
+        while let Some((name, result)) = rx.next().await {
             let alive = this.update(cx, |app, cx| {
                 if app.export.token != token {
                     return false;
                 }
-                app.export.record(&job.name, result);
+                app.export.record(&name, result);
                 cx.notify();
                 true
             });
             if !alive.unwrap_or(false) {
-                return;
+                cancel.store(true, Ordering::Relaxed);
+                break;
             }
         }
         let _ = this.update(cx, |app, cx| {
             if app.export.token == token {
-                app.export.workers -= 1;
-                if app.export.workers == 0 {
-                    app.export.phase = Phase::Done;
-                }
+                app.export.workers = 0;
+                app.export.phase = Phase::Done;
                 cx.notify();
             }
         });

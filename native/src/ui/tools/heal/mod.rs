@@ -25,8 +25,19 @@ struct Brush {
     opacity: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealTab {
+    #[default]
+    Spot,
+    RedEye,
+}
+
 pub struct State {
+    tab: HealTab,
     brush: Brush,
+    eye_pet: bool,
+    eye_selected: Option<usize>,
+    eye_drag: Option<(V, V)>,
     message: Option<String>,
     selection: Option<(String, usize)>,
     hover: Option<V>,
@@ -57,7 +68,11 @@ struct Shapes {
 impl Default for State {
     fn default() -> Self {
         State {
+            tab: HealTab::Spot,
             brush: Brush { mode: Mode::Heal, size: 0.02, feather: 50.0, opacity: 100.0 },
+            eye_pet: false,
+            eye_selected: None,
+            eye_drag: None,
             message: None,
             selection: None,
             hover: None,

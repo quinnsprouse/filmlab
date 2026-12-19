@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use super::commands::{current_shape, update_shape};
-use super::model::{ColorRange, Luminance, Shape};
+use super::model::{ColorRange, DepthRange, Luminance, Shape};
 use super::state::Interaction;
 use super::widgets::{body_text, on_flag, on_value, text_button};
 use crate::ui::app::FilmlabApp;
@@ -166,11 +166,127 @@ fn color_controls(app: &FilmlabApp, id: u32, index: usize, color: &ColorRange, c
     ]
 }
 
+#[derive(Clone, Copy)]
+enum DepthEdge {
+    Near,
+    Far,
+    Feather,
+}
+
+impl DepthEdge {
+    fn label(self) -> &'static str {
+        match self {
+            DepthEdge::Near => "Near",
+            DepthEdge::Far => "Far",
+            DepthEdge::Feather => "Feather",
+        }
+    }
+
+    fn of(self, range: &DepthRange) -> f64 {
+        match self {
+            DepthEdge::Near => range.lo,
+            DepthEdge::Far => range.hi,
+            DepthEdge::Feather => range.feather,
+        }
+    }
+
+    fn max(self) -> f64 {
+        match self {
+            DepthEdge::Feather => MAX_FEATHER,
+            DepthEdge::Near | DepthEdge::Far => 1.0,
+        }
+    }
+
+    fn set(self, range: &DepthRange, value: f64) -> DepthRange {
+        let mut next = range.clone();
+        match self {
+            DepthEdge::Near => next.lo = value.min(range.hi - MIN_GAP).max(0.0),
+            DepthEdge::Far => next.hi = value.max(range.lo + MIN_GAP).min(1.0),
+            DepthEdge::Feather => next.feather = value.clamp(0.0, MAX_FEATHER),
+        }
+        next
+    }
+}
+
+fn depth_slider(id: u32, index: usize, edge: DepthEdge, range: &DepthRange, cx: &mut Context<FilmlabApp>) -> AnyElement {
+    let base = range.clone();
+    let percent = (edge.of(range) * 100.0).round();
+    ParamSlider::new(SharedString::from(format!("masks-depth-{}-{id}-{index}", edge.label())), edge.label(), percent, 0.0, edge.max() * 100.0)
+        .fallback(edge.of(&DepthRange::SUBJECT_PLANE) * 100.0)
+        .shown(format!("{percent:.0}%"))
+        .on_change(on_value(cx, move |app, value, cx| {
+            let shape = Shape::Depth(edge.set(&base, value / 100.0));
+            update_shape(app, id, index, &shape, "Depth range", cx);
+        }))
+        .into_any_element()
+}
+
+fn depth_status(app: &FilmlabApp, picking: bool, cx: &Context<FilmlabApp>) -> &'static str {
+    let d = app.develop.read(cx);
+    match (d.has_depth(), d.depth_estimating(), picking) {
+        (false, true, _) => "Estimating depth…",
+        (false, false, _) => "The depth map isn't ready yet.",
+        (true, _, true) => "Click your subject to center the range on it. ⇧-click widens it.",
+        (true, _, false) => "0% is nearest the camera, 100% farthest.",
+    }
+}
+
+fn depth_controls(app: &FilmlabApp, id: u32, index: usize, range: &DepthRange, cx: &mut Context<FilmlabApp>) -> Vec<AnyElement> {
+    let picking = app.tools.masks.interaction == Interaction::PickDepth(id, index);
+    vec![
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(body_text(depth_status(app, picking, cx)).flex_1().min_w_0())
+            .child(text_button(
+                SharedString::from(format!("masks-pick-depth-{id}-{index}")),
+                if picking { "Done picking" } else { "Pick depth" },
+                picking,
+                super::widgets::on_press(cx, move |app, _, cx| {
+                    app.tools.masks.interaction = if picking { Interaction::Adjust } else { Interaction::PickDepth(id, index) };
+                    cx.notify();
+                }),
+            ))
+            .into_any_element(),
+        depth_slider(id, index, DepthEdge::Near, range, cx),
+        depth_slider(id, index, DepthEdge::Far, range, cx),
+        depth_slider(id, index, DepthEdge::Feather, range, cx),
+    ]
+}
+
+fn edge_readout(edge: f64) -> String {
+    let amount = edge.round();
+    if amount < 0.0 {
+        format!("{:.0} choke", amount.abs())
+    } else if amount > 0.0 {
+        format!("{amount:.0} feather")
+    } else {
+        "0".into()
+    }
+}
+
+fn edge_controls(id: u32, index: usize, edge: f64, cx: &mut Context<FilmlabApp>) -> Vec<AnyElement> {
+    vec![
+        ParamSlider::new(SharedString::from(format!("masks-seg-edge-{id}-{index}")), "Edge", edge, -100.0, 100.0)
+            .fallback(0.0)
+            .shown(edge_readout(edge))
+            .on_change(on_value(cx, move |app, value, cx| {
+                app.develop.update(cx, |d, dcx| d.update_mask_component_edge(id, index, value, dcx));
+            }))
+            .into_any_element(),
+        body_text("Left chokes the edge inward, right feathers it after Refine.").into_any_element(),
+    ]
+}
+
 pub fn range_controls(app: &FilmlabApp, id: u32, index: usize, shape: &Shape, window: &mut Window, cx: &mut Context<FilmlabApp>) -> Vec<AnyElement> {
     match shape {
         Shape::Luminance(range) => luminance_controls(app, id, index, range, window, cx),
         Shape::Color(color) => color_controls(app, id, index, color, cx),
-        Shape::Subject | Shape::Sky | Shape::Background => vec![body_text("Uses the file's embedded mattes or a quick estimate.").into_any_element()],
+        Shape::Depth(range) => depth_controls(app, id, index, range, cx),
+        Shape::Object { edge, .. } | Shape::Prompt { edge, .. } => edge_controls(id, index, *edge, cx),
+        Shape::Subject | Shape::Sky | Shape::Background => vec![body_text("Legacy mask (delete and re-pick above for SAM 3).").into_any_element()],
         _ => Vec::new(),
     }
 }

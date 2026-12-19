@@ -250,7 +250,11 @@ impl Search<'_, '_> {
             if (r - self.goal.target).abs() <= tol {
                 break;
             }
-            let next = next_try(&tries, self.lo, self.hi).filter(|next| tries.iter().all(|t| (t.0 - next).abs() > 1e-9));
+            let first_guess = match tries.as_slice() {
+                [only] => exposure_guess(self.goal, only.0, r).map(|x| x.clamp(self.lo, self.hi)),
+                _ => None,
+            };
+            let next = first_guess.or_else(|| next_try(&tries, self.lo, self.hi)).filter(|next| tries.iter().all(|t| (t.0 - next).abs() > 1e-9));
             match next.map(|next| self.at_x(next)).transpose()?.flatten() {
                 Some(moved) if tries.iter().all(|t| (t.3 - moved.0).abs() > 1e-12) => (v, settings) = moved,
                 _ => break,
@@ -258,6 +262,16 @@ impl Search<'_, '_> {
         }
         Ok(tries)
     }
+}
+
+const LUMA_MEASURES: [&str; 8] = ["p1", "p5", "p25", "p50", "p75", "p95", "p99", "mean"];
+
+/// The exposure that brings a luma `reading` taken at exposure `at` to the goal's target, for the first step of an
+/// exposure search: display luma follows linear light at about its 1/2.2 power, so a ratio of readings is 2.2 times
+/// its log2 in stops. The tone curve and film bend it, which the steps after it correct.
+fn exposure_guess(goal: &Goal, at: f64, reading: f64) -> Option<f64> {
+    let readable = goal.control == "light.exposure" && LUMA_MEASURES.contains(&goal.measure.as_str()) && reading > 1e-3 && goal.target > 1e-3;
+    readable.then(|| at + 2.2 * (goal.target / reading).log2())
 }
 
 fn closest(tries: Vec<Try>) -> Option<Try> {

@@ -1,4 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -119,14 +120,17 @@ async function parseBody(res) {
   return { json, text, type };
 }
 
+const NAMED_BY = { "tools/call": "name", "prompts/get": "name", "resources/read": "uri", "resources/subscribe": "uri", "resources/unsubscribe": "uri" };
+
 let nextId = 1;
 async function rpc(method, params = {}, opts = {}) {
+  const name = params[NAMED_BY[method]];
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
     "MCP-Protocol-Version": VERSION,
     "Mcp-Method": method,
-    ...(method === "tools/call" ? { "Mcp-Name": params.name } : {}),
+    ...(name === undefined ? {} : { "Mcp-Name": name }),
     ...opts.headers,
   };
   const body = {
@@ -147,6 +151,12 @@ async function rpc(method, params = {}, opts = {}) {
 
 const usage = [];
 const tokens = (bytes) => Math.ceil(bytes / 4);
+const TOOLS_LIST_MAX_BYTES = 4000;
+const TOOLS_LIST_MAX_TOKENS = 1000;
+const INSTRUCTIONS_MAX_TOKENS = 120;
+const SKILL_MAX_TOKENS = 800;
+const SKILL_URI = "skill://filmlab/develop/SKILL.md";
+const SKILL_FILES = 7;
 
 function jpegSize(buf) {
   assert(buf[0] === 0xff && buf[1] === 0xd8, "not a JPEG");
@@ -233,6 +243,9 @@ function legacy(name, a) {
   }
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const isPng = (buf) => buf.subarray(0, 8).equals(PNG_SIGNATURE);
+
 function imageSize(buf) {
   if (buf.subarray(1, 4).toString() === "PNG") return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20), png: true };
   return { ...jpegSize(buf), png: false };
@@ -272,7 +285,7 @@ async function tool(oldName, oldArgs = {}, { allowError = false, label, raw = fa
   usage.push({ label: label || oldName, textBytes, imageBytes });
   imgs.forEach((b, i) =>
     fs.writeFileSync(
-      path.join(images, `${String(++imageCount).padStart(2, "0")}-${name}${i ? "-" + i : ""}.jpg`),
+      path.join(images, `${String(++imageCount).padStart(2, "0")}-${name}${i ? "-" + i : ""}.${isPng(b) ? "png" : "jpg"}`),
       b,
     ),
   );
@@ -360,7 +373,10 @@ await check("protocol/discover", async () => {
     `supportedVersions ${JSON.stringify(res.supportedVersions)}`,
   );
   assert(res.capabilities?.tools !== undefined, "capabilities.tools missing");
-  return `versions ${res.supportedVersions.join(",")}`;
+  assert(typeof res.instructions === "string" && res.instructions.length > 0, "instructions missing");
+  const said = tokens(Buffer.byteLength(res.instructions));
+  assert(said <= INSTRUCTIONS_MAX_TOKENS, `instructions are ~${said} tokens, over ${INSTRUCTIONS_MAX_TOKENS}`);
+  return `versions ${res.supportedVersions.join(",")}, instructions ~${said} tokens`;
 });
 
 await check("protocol/tools-list", async () => {
@@ -384,6 +400,8 @@ await check("protocol/tools-list", async () => {
   toolList = ra.tools;
   const bytes = Buffer.byteLength(JSON.stringify(ra.tools));
   usage.push({ label: "tools/list", textBytes: bytes, imageBytes: 0 });
+  assert(bytes <= TOOLS_LIST_MAX_BYTES, `tools/list is ${bytes} bytes, over ${TOOLS_LIST_MAX_BYTES}`);
+  assert(tokens(bytes) <= TOOLS_LIST_MAX_TOKENS, `tools/list is ~${tokens(bytes)} tokens, over ${TOOLS_LIST_MAX_TOKENS}`);
   return `${names.length} tools, ${bytes} bytes (~${tokens(bytes)} tokens), ttlMs ${ra.ttlMs}, scope ${ra.cacheScope}`;
 });
 
@@ -471,6 +489,89 @@ await check("protocol/tools-complete", () => {
   const have = toolList.map((t) => t.name);
   assert(JSON.stringify(have.toSorted()) === JSON.stringify(want.toSorted()), `tools ${have.join(",")}`);
   return `${have.length} tools`;
+});
+
+const sha256 = (text) => `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+function bodyWithoutFrontmatter(text) {
+  if (!text.startsWith("---\n")) return text;
+  const end = text.indexOf("\n---\n", 4);
+  return end < 0 ? text : text.slice(end + "\n---\n".length).replace(/^\n+/, "");
+}
+async function result(method, params = {}) {
+  const r = await rpc(method, params);
+  assert(r.status === 200, `${method}: HTTP ${r.status} ${r.text.slice(0, 200)}`);
+  assert(r.json && !r.json.error, `${method}: JSON-RPC error ${JSON.stringify(r.json?.error)}`);
+  return r.json.result;
+}
+async function readResource(uri) {
+  const res = await result("resources/read", { uri });
+  const [contents] = res.contents ?? [];
+  assert(contents?.uri === uri && typeof contents.text === "string", `resources/read ${uri}: ${JSON.stringify(res).slice(0, 200)}`);
+  return contents.text;
+}
+
+await check("protocol/discover-skills", async () => {
+  const res = await result("server/discover");
+  assert(res.capabilities?.resources !== undefined, "capabilities.resources missing");
+  const skills = res.capabilities?.extensions?.["io.modelcontextprotocol/skills"];
+  assert(skills !== undefined, `capabilities.extensions lacks io.modelcontextprotocol/skills: ${JSON.stringify(res.capabilities?.extensions)}`);
+  for (const v of ["2026-07-28", "2025-11-25"])
+    assert(res.supportedVersions?.includes(v), `supportedVersions ${JSON.stringify(res.supportedVersions)} lacks ${v}`);
+  assert(res.ttlMs > 0, `ttlMs ${res.ttlMs}`);
+  assert(res.cacheScope === "public", `cacheScope ${res.cacheScope}`);
+  return `skills ${JSON.stringify(skills)}, ttlMs ${res.ttlMs}`;
+});
+
+let skillFiles = [];
+await check("protocol/skills-list-get-and-digests", async () => {
+  const list = await result("skills/list");
+  assert(list.skills?.length === 1, `skills ${JSON.stringify(list.skills?.map((s) => s.uri))}`);
+  const [skill] = list.skills;
+  assert(skill.uri === SKILL_URI, `uri ${skill.uri}`);
+  assert(skill.frontmatter?.name === "develop", `frontmatter.name ${skill.frontmatter?.name}`);
+  assert(skill.frontmatter.description?.length > 0, "frontmatter.description empty");
+  assert(Array.isArray(skill.resources), `resources ${JSON.stringify(skill.resources)}`);
+  const got = await result("skills/get", { uri: SKILL_URI });
+  assert(JSON.stringify(got.skill) === JSON.stringify(skill), "skills/get differs from skills/list");
+  const unknown = await rpc("skills/get", { uri: "skill://filmlab/nope/SKILL.md" });
+  assert(unknown.json?.error?.code === -32602, `unknown skill: ${unknown.text.slice(0, 200)}`);
+  assert(/SKILL\.md/.test(unknown.json.error.message), `unknown skill error doesn't name the served skill: ${unknown.json.error.message}`);
+  const texts = new Map();
+  for (const f of skill.resources) {
+    const text = await readResource(f.uri);
+    assert(Buffer.byteLength(text) === f.size, `${f.uri}: ${Buffer.byteLength(text)} bytes, manifest says ${f.size}`);
+    assert(/^sha256:[0-9a-f]{64}$/.test(f.digest) && sha256(text) === f.digest, `${f.uri}: digest ${sha256(text)}, manifest says ${f.digest}`);
+    texts.set(f.uri, text);
+  }
+  const entry = texts.get(SKILL_URI);
+  assert(entry, "the manifest doesn't list SKILL.md");
+  const entryTokens = tokens(Buffer.byteLength(entry));
+  assert(entryTokens <= SKILL_MAX_TOKENS, `SKILL.md is ~${entryTokens} tokens, over ${SKILL_MAX_TOKENS}`);
+  const links = [...entry.matchAll(/\]\(([^)]+)\)/g)].map((m) => m[1]);
+  assert(links.length === skill.resources.length - 1, `SKILL.md links ${links.length} files, the manifest lists ${skill.resources.length - 1} more`);
+  for (const link of links) {
+    assert(/^references\/[\w-]+\.md$/.test(link), `SKILL.md links ${link}, not references/*.md`);
+    assert(texts.has(new URL(link, SKILL_URI).href), `SKILL.md links ${link}, which the skill doesn't list`);
+  }
+  skillFiles = skill.resources;
+  return `${skill.resources.length} files verified byte-for-byte, SKILL.md ~${entryTokens} tokens, ${links.length} links resolve`;
+});
+
+await check("protocol/resources-and-guide-parity", async () => {
+  const list = await result("resources/list");
+  assert(list.resources?.length === SKILL_FILES, `resources ${list.resources?.length}, want ${SKILL_FILES}`);
+  assert(list.ttlMs > 0, `ttlMs ${list.ttlMs}`);
+  const uris = list.resources.map((r) => r.uri);
+  assert(JSON.stringify(uris.toSorted()) === JSON.stringify(skillFiles.map((f) => f.uri).toSorted()), `resources/list ${uris} vs the skill's files`);
+  for (const r of list.resources) assert(r.mimeType === "text/markdown" && r.size > 0, `${r.uri}: mimeType ${r.mimeType}, size ${r.size}`);
+  const topics = { workflow: "SKILL.md", masks: "references/masks.md", curves: "references/curves.md", crop: "references/crop.md", metrics: "references/metrics.md", batch: "references/batch.md" };
+  for (const [topic, file] of Object.entries(topics)) {
+    const served = await readResource(`skill://filmlab/develop/${file}`);
+    const want = topic === "workflow" ? bodyWithoutFrontmatter(served) : served;
+    const g = await tool("guide", { topic }, { raw: true, label: `guide(${topic})` });
+    assert(g.text === want, `guide ${topic} differs from ${file} (${g.text.length} vs ${want.length} chars)`);
+  }
+  return `${list.resources.length} resources; guide matches ${Object.keys(topics).join(", ")}`;
 });
 
 let photoIds = [];
@@ -1306,6 +1407,28 @@ await check("edit/film-null", async () => {
   return "off, and stays off";
 });
 
+await check("edit/physical-stock", async () => {
+  const photo = photoG;
+  const apply = (physical) => call("edit", { photo, film: { physical } });
+  const settings = async () => (await call("status", { photo, part: "state" })).json.film.physical;
+  const preview = async () => (await call("look", { photo, mode: "preview", edge: 384 })).images[0];
+  try {
+    await apply({ stock: "trix400", push_stops: 0.5, auto_print: false, depth_sculpt: 0 });
+    const pushed = await preview();
+    await apply({ stock: "trix400" });
+    assert((await settings()).push_stops === 0.5, "reselecting Tri-X lost the push");
+    assert(pushed.equals(await preview()), "reselecting Tri-X changed the print");
+    await apply({ stock: "cinestill800t" });
+    const next = await settings();
+    assert(next.stock === "cinestill800t" && next.push_stops === 0, `800T development ${JSON.stringify(next)}`);
+    assert(next.auto_print === false && next.depth_sculpt === 0, "switching stock reset metering or depth");
+    assert(!pushed.equals(await preview()), "800T kept the Tri-X print");
+    return "same stock retains the push and grain, new stock starts at normal development";
+  } finally {
+    await apply(null);
+  }
+});
+
 await check("edit/nested-overrides", async () => {
   const tries = [
     ["fit photo", "edit", { photo: photoG, fit: { photo: photoF, control: "light.exposure", measure: "p50", to: 0.5 } }],
@@ -1796,7 +1919,7 @@ await check("folders/same-name", async () => {
   return "each folder's photo read and edited as its own";
 });
 
-function pngRows(buf) {
+function pngRows(buf, grid = 0) {
   assert(buf.subarray(1, 4).toString() === "PNG", "not a PNG");
   const idat = [];
   let header;
@@ -1816,6 +1939,8 @@ function pngRows(buf) {
   let prev = Buffer.alloc(stride);
   let flat = 0;
   let sum = 0;
+  const sums = new Float64Array(grid * grid * 3);
+  const pixels = grid ? createHash("sha256") : null;
   for (let y = 0; y < h; y++) {
     const filter = raw[y * (stride + 1)];
     const row = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
@@ -1834,12 +1959,18 @@ function pngRows(buf) {
         lo = Math.min(lo, v);
         hi = Math.max(hi, v);
         sum += v;
+        if (grid) {
+          const x = Math.floor(i / channels);
+          const cell = Math.floor(y * grid / h) * grid + Math.floor(x * grid / w);
+          sums[cell * 3 + i % channels] += v;
+        }
       }
     }
+    pixels?.update(row);
     flat += hi <= 12 && hi - lo <= 12;
     prev = row;
   }
-  return { w, h, flat, mean: sum / (w * h * 3) };
+  return { w, h, flat, mean: sum / (w * h * 3), sums, digest: pixels?.digest("hex") };
 }
 
 await check("export/full-size-right-after-heavy-edits", async () => {
@@ -1885,6 +2016,266 @@ await check("export/full-size-right-after-heavy-edits", async () => {
     assert(Math.abs(mean - means[k % 2]) < 0.05, `export ${k} mean ${mean.toFixed(2)}, the same edit's first export ${means[k % 2].toFixed(2)}`);
   }
   return `${ROUNDS} full-size exports of ${portrait}, each straight after a heavy edit: no black rows, means ${means.map((m) => m.toFixed(2)).join(" / ")}`;
+});
+
+const maskPhoto = others[3];
+const OVERLAYS = ["rubylith", "rubylith_bw", "on_black", "on_white", "matte", "contour"];
+const LOSSLESS_OVERLAYS = new Set(["on_black", "on_white", "matte", "contour"]);
+const MASK_VIEW_EDGE = 512;
+const CONCISE = 300;
+const unit = (v) => typeof v === "number" && v >= 0 && v <= 1;
+const isBox = (b) => Array.isArray(b) && b.length === 4 && b.every(unit) && b[0] < b[2] && b[1] < b[3];
+const stateOf = async (photo) => (await call("status", { part: "state", photo })).json.state;
+const masksOf = async (photo) => (await call("look", { mode: "mask", photo })).json.masks ?? [];
+const sameHistory = (a, b) => a.step === b.step && a.steps === b.steps;
+async function exposureTrial(photo) {
+  const r = await call("look", { mode: "compare", photo, image: "none", args: { values: { "light.exposure": "+1" } } });
+  assert(typeof r.json?.was?.p50 === "number" && typeof r.json.now?.p50 === "number", `compare ${r.text.slice(0, 200)}`);
+  return r.json;
+}
+function checkPicture(r, overlay, { lossless }) {
+  assert(r.images.length === 1, `${overlay}: ${r.images.length} images`);
+  const [img] = r.images;
+  if (lossless) assert(isPng(img), `${overlay}: not a PNG (starts ${img.subarray(0, 8).toString("hex")})`);
+  const { w, h } = imageSize(img);
+  assert(JSON.stringify(r.json.size) === JSON.stringify([w, h]), `${overlay}: size ${JSON.stringify(r.json.size)}, image ${w}x${h}`);
+  assert(Math.max(w, h) <= MASK_VIEW_EDGE, `${overlay}: ${w}x${h} over ${MASK_VIEW_EDGE}`);
+  assert(r.json.px_per_output > 0, `${overlay}: px_per_output ${r.json.px_per_output}`);
+  return { w, h };
+}
+function refusedConcisely(r, pattern, what) {
+  assert(r.isError, `${what} was accepted: ${r.text.slice(0, 200)}`);
+  assert(pattern.test(r.text), `${what}: "${r.text}" doesn't match ${pattern}`);
+  assert(r.text.length <= CONCISE, `${what}: ${r.text.length} chars, over ${CONCISE}`);
+}
+
+let radial;
+await check("masks/visual-modes", async () => {
+  assert(maskPhoto, `need 4 photos besides the open one, have ${others.length}`);
+  const known = new Set((await masksOf(maskPhoto)).map((m) => m.id));
+  await call("edit", { photo: maskPhoto, action: "command", args: { name: "mask.add", params: { kind: "radial", center: { x: 0.5, y: 0.5 }, rx: 0.2, ry: 0.2, feather: 20, name: "e2e radial" } } });
+  const added = (await masksOf(maskPhoto)).filter((m) => !known.has(m.id));
+  assert(added.length === 1 && /radial/.test(added[0].components?.join(" ")), `mask.add made ${JSON.stringify(added)}`);
+  radial = added[0].id;
+  const history = await historyOf(maskPhoto);
+  const state = await stateOf(maskPhoto);
+  const trialBefore = await exposureTrial(maskPhoto);
+
+  const numbers = (await call("look", { mode: "mask", photo: maskPhoto, args: { id: radial } })).json;
+  assert(numbers.id === radial && numbers.coverage_pct > 0, `mask ${radial}: ${JSON.stringify(numbers)}`);
+  assert(isBox(numbers.bbox), `bbox ${JSON.stringify(numbers.bbox)}`);
+  assert(typeof numbers.soft_edge_pct === "number", `soft_edge_pct ${numbers.soft_edge_pct}`);
+  const [cx, cy] = [(numbers.bbox[0] + numbers.bbox[2]) / 2, (numbers.bbox[1] + numbers.bbox[3]) / 2];
+  assert(Math.abs(cx - 0.5) < 0.1 && Math.abs(cy - 0.5) < 0.1, `a centred radial's bbox centre is ${cx.toFixed(3)}, ${cy.toFixed(3)}`);
+
+  for (const overlay of OVERLAYS) {
+    const r = await call("look", { mode: "mask", photo: maskPhoto, args: { id: radial, overlay } }, { label: `look(mask ${overlay})` });
+    assert(r.json?.overlay === overlay && r.json.id === radial, `${overlay}: ${r.text.slice(0, 200)}`);
+    assert(isBox(r.json.region), `${overlay}: region ${JSON.stringify(r.json.region)} isn't cropped to the mask`);
+    checkPicture(r, overlay, { lossless: LOSSLESS_OVERLAYS.has(overlay) });
+  }
+
+  const frame = await call("look", { mode: "mask", photo: maskPhoto, args: { id: radial, overlay: "matte", focus: "frame" } });
+  assert(frame.json.region === undefined, `focus frame has region ${JSON.stringify(frame.json.region)}`);
+  const { w, h } = checkPicture(frame, "matte frame", { lossless: true });
+  const preview = imageSize((await call("look", { mode: "preview", photo: maskPhoto, edge: MASK_VIEW_EDGE })).images[0]);
+  assert(Math.abs(w / h - preview.w / preview.h) < 0.02, `focus frame is ${w}x${h}, the photo ${preview.w}x${preview.h}`);
+
+  assert(sameHistory(await historyOf(maskPhoto), history), "looking at a mask added history");
+  assert((await stateOf(maskPhoto)) === state, "looking at a mask changed the edit");
+  const trialAfter = await exposureTrial(maskPhoto);
+  assert(trialAfter.was.p50 === trialBefore.was.p50 && trialAfter.now.p50 === trialBefore.now.p50, `overlays moved a later compare: was ${trialBefore.was.p50} -> ${trialAfter.was.p50}, now ${trialBefore.now.p50} -> ${trialAfter.now.p50}`);
+  const same = await call("look", { mode: "compare", photo: maskPhoto, from: "current", to: "current", image: "none" });
+  assert(same.json?.identical === true, `current differs from itself after overlays: ${same.text.slice(0, 200)}`);
+  return `mask ${radial}: ${numbers.coverage_pct}% in ${JSON.stringify(numbers.bbox)}, ${OVERLAYS.length} overlays, frame ${w}x${h}; history and compare untouched`;
+});
+
+await check("masks/visual-errors", async () => {
+  assert(radial !== undefined, "no radial mask from masks/visual-modes");
+  const missing = await call("look", { mode: "mask", photo: maskPhoto, args: { id: 9999 } }, { allowError: true });
+  refusedConcisely(missing, new RegExp(`no mask 9999; the masks are .*${radial}`), "mask 9999");
+  const neon = await call("look", { mode: "mask", photo: maskPhoto, args: { id: radial, overlay: "neon" } }, { allowError: true });
+  refusedConcisely(neon, /unknown overlay neon; overlays are .*on_black/, "overlay neon");
+  return `${missing.text} / ${neon.text}`;
+});
+
+await check("masks/trial-commit", async () => {
+  assert(radial !== undefined, "no radial mask from masks/visual-modes");
+  const history = await historyOf(maskPhoto);
+  const state = await stateOf(maskPhoto);
+  const patch = { id: radial, invert: true, values: { exposure: 0.6 } };
+  const t = await call("look", { mode: "compare", photo: maskPhoto, image: "pair", args: { patch, overlay: "on_black" } });
+  const trial = t.json?.trial;
+  assert(/^mT\d+$/.test(trial ?? ""), `trial ${trial}: ${t.text.slice(0, 200)}`);
+  assert(t.json.alpha?.added_pct > 0 && t.json.alpha.removed_pct > 0, `inverting moved no alpha: ${JSON.stringify(t.json.alpha)}`);
+  assert(t.images.length === 1 && isPng(t.images[0]), "the trial's pair isn't a PNG");
+  assert(sameHistory(await historyOf(maskPhoto), history) && (await stateOf(maskPhoto)) === state, "a trial changed the photo");
+
+  const again = await call("look", { mode: "mask", photo: maskPhoto, args: { trial, overlay: "on_white" } });
+  assert(again.json?.id === radial && again.json.coverage_pct > 0, `trial ${trial}: ${again.text.slice(0, 200)}`);
+  checkPicture(again, "trial on_white", { lossless: true });
+  assert(sameHistory(await historyOf(maskPhoto), history), "looking at a trial added history");
+
+  const made = await call("edit", { photo: maskPhoto, action: "mask", args: { trial } });
+  assert(made.json?.id === radial && made.json.coverage_pct > 0, `commit: ${made.text.slice(0, 200)}`);
+  const after = await historyOf(maskPhoto);
+  assert(after.step === history.step + 1, `committing ${trial} took ${after.step - history.step} steps`);
+  const inverted = (await masksOf(maskPhoto)).find((m) => m.id === radial);
+  assert(inverted?.invert === true, `mask ${radial} after the commit: ${JSON.stringify(inverted)}`);
+  const twice = await call("edit", { photo: maskPhoto, action: "mask", args: { trial } }, { allowError: true });
+  refusedConcisely(twice, new RegExp(`no trial ${trial}`), `committing ${trial} twice`);
+  assert(sameHistory(await historyOf(maskPhoto), after), "a refused second commit added history");
+
+  const stale = (await call("look", { mode: "compare", photo: maskPhoto, image: "none", args: { patch: { id: radial, invert: false } } })).json.trial;
+  await call("edit", { photo: maskPhoto, values: { "light.exposure": "+0.1" } });
+  const moved = await historyOf(maskPhoto);
+  const conflict = await call("edit", { photo: maskPhoto, action: "mask", args: { trial: stale } }, { allowError: true });
+  refusedConcisely(conflict, /conflict: trial mT\d+ was made from state/, `committing ${stale} after the photo moved`);
+  assert(sameHistory(await historyOf(maskPhoto), moved), "a refused stale commit added history");
+  await call("edit", { photo: maskPhoto, action: "undo" });
+  return `${trial}: +${t.json.alpha.added_pct}% / -${t.json.alpha.removed_pct}% alpha, one step; twice and stale refused`;
+});
+
+await check("masks/depth-and-trial", async () => {
+  assert(maskPhoto, "no photo for masks");
+  const history = await historyOf(maskPhoto);
+  const d = await call("look", { mode: "depth", photo: maskPhoto, args: { points: [[0.5, 0.5]], map: true } }, { allowError: true });
+  if (d.isError) {
+    assert(/depth/i.test(d.text) && /luminanceRange|colorRange|sam3/.test(d.text), `no depth, and the error doesn't say what to use instead: ${d.text}`);
+    const refused = await call("edit", { photo: maskPhoto, action: "mask", args: { source: { kind: "depth", lo: 0, hi: 0.45 }, values: { exposure: 0.6 } } }, { allowError: true });
+    refusedConcisely(refused, /depth/i, "a depth source without a depth map");
+    assert(sameHistory(await historyOf(maskPhoto), history), "a refused depth mask added history");
+    throw new Skip(`no depth map (${d.text.slice(0, 100)}); depth sources are refused, not made empty`);
+  }
+  const [sample] = d.json?.samples ?? [];
+  assert(unit(sample?.z) && (d.json.relative ? !("m" in sample) : sample.m > 0), `depth at the centre: ${JSON.stringify(sample)}`);
+  assert(d.images.length === 1 && isPng(d.images[0]), "the depth map isn't a PNG");
+  const band = sample.z < 0.45 ? [0, 0.45] : [Math.max(0, sample.z - 0.2), Math.min(1, sample.z + 0.2)];
+  const [lo, hi] = band.map((v) => Math.round(v * 1000) / 1000);
+  const source = { kind: "depth", lo, hi, feather: 0.1 };
+  const t = await call("look", { mode: "compare", photo: maskPhoto, image: "pair", args: { patch: { source, values: { exposure: 0.6 } }, overlay: "on_black" } });
+  const trial = t.json?.trial;
+  assert(/^mT\d+$/.test(trial ?? ""), `trial ${trial}: ${t.text.slice(0, 200)}`);
+  assert(t.json.alpha?.added_pct > 0, `depth ${lo}-${hi} added no alpha: ${JSON.stringify(t.json.alpha)}`);
+  assert(sameHistory(await historyOf(maskPhoto), history), "a depth trial added history");
+  const again = await call("look", { mode: "mask", photo: maskPhoto, args: { trial, overlay: "on_white" } });
+  assert(again.json?.coverage_pct > 0, `trial ${trial}: ${again.text.slice(0, 200)}`);
+  checkPicture(again, "depth trial on_white", { lossless: true });
+  const made = await call("edit", { photo: maskPhoto, action: "mask", args: { trial } });
+  assert(made.json?.coverage_pct > 0 && made.json.id === t.json.id, `commit: ${made.text.slice(0, 200)}`);
+  assert((await historyOf(maskPhoto)).step === history.step + 1, "committing the depth trial wasn't one step");
+  const twice = await call("edit", { photo: maskPhoto, action: "mask", args: { trial } }, { allowError: true });
+  refusedConcisely(twice, new RegExp(`no trial ${trial}`), `committing ${trial} twice`);
+  assert((await historyOf(maskPhoto)).step === history.step + 1, "a refused second commit added history");
+  const scale = d.json.relative ? "relative" : `${sample.m} m`;
+  return `z ${sample.z} (${scale}) at the centre; band ${lo}-${hi}: +${t.json.alpha.added_pct}%, mask ${made.json.id} ${made.json.coverage_pct}% in one step`;
+});
+
+let subjectPhoto;
+await check("masks/people-and-portrait", async () => {
+  let found;
+  for (const photo of [maskPhoto, ...photoIds.filter((id) => id !== maskPhoto)]) {
+    const p = await call("look", { mode: "people", photo, args: { labels: true } }, { allowError: true, label: "look(people)" });
+    if (p.isError && /Apple Vision/.test(p.text)) throw new Skip(p.text);
+    assert(!p.isError, `look people ${photo}: ${p.text}`);
+    const { state, people_rev: rev, people } = p.json ?? {};
+    assert(p.json.photo === photo && typeof state === "string" && typeof rev === "string" && Array.isArray(people), `look people ${photo}: ${p.text.slice(0, 200)}`);
+    assert(people.every((person, i) => person.id === i + 1 && isBox(person.bbox)), `people ${JSON.stringify(people)}`);
+    assert(p.images.length === (people.length ? 1 : 0), `${people.length} people came with ${p.images.length} pictures`);
+    if (people.length) {
+      subjectPhoto = photo;
+      found = { photo, rev, count: people.length };
+      break;
+    }
+  }
+  if (!found) throw new Skip("no person in any fixture photo");
+  const { photo, rev, count } = found;
+  const history = await historyOf(photo);
+  const portrait = (over) => ({ source: { kind: "portrait", person: 1, people_rev: rev, target: "face_skin", ...over }, values: { exposure: 0.25 } });
+  const stale = await call("edit", { photo, action: "mask", args: portrait({ people_rev: "stale" }) }, { allowError: true });
+  refusedConcisely(stale, /since people_rev stale .*run look people again/, "a stale people_rev");
+  const past = await call("edit", { photo, action: "mask", args: portrait({ person: count + 1 }) }, { allowError: true });
+  refusedConcisely(past, new RegExp(`no person ${count + 1}: look people finds ${count}`), `person ${count + 1} of ${count}`);
+  assert(sameHistory(await historyOf(photo), history), "a refused portrait mask added history");
+  const made = await call("edit", { photo, action: "mask", args: portrait({}) }, { allowError: true });
+  if (made.isError && /install|model|SAM/i.test(made.text)) throw new Skip(`portrait masks need a model here: ${made.text.slice(0, 120)}`);
+  assert(!made.isError && made.json?.coverage_pct > 0, `face_skin of person 1: ${made.text.slice(0, 200)}`);
+  assert((await historyOf(photo)).step === history.step + 1, "a portrait mask wasn't one step");
+  return `${photo}: ${count} people (rev ${rev}); face_skin ${made.json.coverage_pct}% via ${made.json.method}; stale rev and person ${count + 1} refused`;
+});
+
+await check("masks/self-correcting-errors", async () => {
+  assert(maskPhoto, "no photo for masks");
+  const history = await historyOf(maskPhoto);
+  const refuse = async (source, pattern, what) =>
+    refusedConcisely(await call("edit", { photo: maskPhoto, action: "mask", args: { source, values: { exposure: 0.3 } } }, { allowError: true }), pattern, what);
+  await refuse({ kind: "portrait", target: "face_skins" }, /unknown portrait target face_skins; did you mean face_skin\?/, "target face_skins");
+  await refuse({ kind: "portrait", person: 0, target: "face_skin" }, /person counts from 1, as look people numbers them/, "person 0");
+  await refuse({ kind: "depth", lo: 0.5, hi: 0.5 }, /0 <= lo < hi <= 1/, "depth lo = hi");
+  await refuse({ kind: "depth", lo: 0.7, hi: 0.2 }, /0 <= lo < hi <= 1/, "depth lo > hi");
+  await refuse({ kind: "sam3" }, /a sam3 source needs text, points or box/, "sam3 with nothing to select");
+  await refuse({ kind: "sam3", text: "sky", points: [[0.5, 0.5]] }, /by text, or by points and box, not both/, "sam3 with text and points");
+  assert(sameHistory(await historyOf(maskPhoto), history), "a refused mask added history");
+  return "face_skins, person 0, depth lo >= hi, sam3 empty and sam3 text+points each refused with how to fix it";
+});
+
+async function editedCopy(photo, edit) {
+  const folder = fs.mkdtempSync(path.join(runDir, "preview-"));
+  fs.copyFileSync(path.join(photos, photo), path.join(folder, photo));
+  await tool("open_folder", { path: folder });
+  await call("edit", { photo, ...edit });
+  return folder;
+}
+
+await check("look/cropped-region-before-and-after-zoom", async () => {
+  const photo = photoIds.find((id) => /\.dng$/i.test(id)) ?? photoIds[0];
+  const rect = { x0: 0.18, y0: 0.18, x1: 0.82, y1: 0.82 };
+  const params = { settings: { crop: { geometry: { rect, angle: 0 } } } };
+  await editedCopy(photo, { action: "command", args: { name: "develop.merge", params } });
+  const region = [0.625, 0.625, 1, 1];
+  const proof = () => call("look", { photo, mode: "preview", region, edge: 828 });
+  const first = await proof();
+  await call("look", { photo, mode: "preview", region: [0.46, 0.46, 0.54, 0.54], edge: 512 });
+  const second = await proof();
+  assert(first.images[0].equals(second.images[0]), `${photo} cropped proof changed after zoom, ${first.json.size} to ${second.json.size}`);
+  return `${photo} ${first.json.size.join("×")} identical before and after zoom`;
+});
+
+async function comparePreviewToExport(edit) {
+  const photo = subjectPhoto ?? photoIds.find((id) => /\.dng$/i.test(id)) ?? photoIds[0];
+  const edge = 1024;
+  const preview = async () => (await call("look", { photo, mode: "preview", region: [0, 0, 1, 1], edge })).images[0];
+  const printPhoto = async (folder) => {
+    const output = path.join(folder, "export");
+    fs.mkdirSync(output);
+    const args = { ids: [photo], folder: output, format: "png", color_space: "srgb", sharpen: "none", long_edge: edge };
+    const exported = await call("photos", { action: "export", args });
+    return fs.readFileSync(exported.json.files[0]);
+  };
+  const folder = await editedCopy(photo, edit);
+  const firstView = await preview();
+  const firstPrint = await printPhoto(folder);
+  const otherPrint = await printPhoto(await editedCopy(photo, edit));
+  assert(firstView.equals(await preview()), `${photo} preview changed when exporting first`);
+  const view = pngRows(firstView, 8);
+  const print = pngRows(firstPrint, 8);
+  const other = pngRows(otherPrint, 8);
+  assert(print.digest === other.digest, `${photo} print changed depending on which opened first`);
+  assert(view.w === print.w && view.h === print.h, `preview ${view.w}×${view.h}, export ${print.w}×${print.h}`);
+  const delta = view.sums.reduce((error, sum, i) => error + Math.abs(sum - print.sums[i]), 0) / (view.w * view.h * 3);
+  assert(delta < 2, `${photo} preview mean ${view.mean}, export mean ${print.mean}, regional difference ${delta}`);
+  return `${photo} regional RGB difference ${delta.toFixed(2)} of 255`;
+}
+
+await check("export/physical-preview-metering", () => {
+  const physical = { stock: "portra400", auto_print: true, depth_sculpt: 0 };
+  return comparePreviewToExport({ film: { physical } });
+});
+
+await check("export/subject-mask-without-film", () => {
+  const mask = { id: 1, name: "Subject", components: [{ shape: { kind: "subject" } }], adjust: { exposure: 1.6 } };
+  const params = { settings: { masks: [mask] } };
+  return comparePreviewToExport({ action: "command", args: { name: "develop.merge", params } });
 });
 
 console.log("\n# token report (tokens ~ bytes/4)");

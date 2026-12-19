@@ -101,6 +101,28 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). `None` when no candidate fits in the image.
+fn spot_proxy(src: &Rgb32f, frame: &Frame, w: usize, h: usize) -> std::sync::Arc<Rgb32f> {
+    type Entry = (u64, Frame, usize, usize, std::sync::Arc<Rgb32f>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let key = crate::optics::fingerprint(src);
+    if let Some(img) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|e| e.0 == key && e.1 == *frame && (e.2, e.3) == (w, h))
+        .map(|e| e.4.clone())
+    {
+        return img;
+    }
+    let img = std::sync::Arc::new(frame.sample(src, w, h));
+    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.push((key, frame.clone(), w, h, img.clone()));
+    if c.len() > 4 {
+        c.remove(0);
+    }
+    img
+}
+
 pub fn pick_source(
     src: &Rgb32f,
     info: &crate::SourceInfo,
@@ -113,18 +135,46 @@ pub fn pick_source(
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    let first = *spot.points.first()?;
+    let pick_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h_val = std::collections::hash_map::DefaultHasher::new();
+        (
+            crate::optics::fingerprint(src),
+            format!("{frame:?}"),
+            w,
+            h,
+            first.x.to_bits(),
+            first.y.to_bits(),
+            spot.size.to_bits(),
+            avoid.map(|p| (p.x.to_bits(), p.y.to_bits())),
+        )
+            .hash(&mut h_val);
+        h_val.finish()
+    };
+    static PICKS: std::sync::Mutex<Vec<(u64, Option<Point>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, cached)) = PICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == pick_key) {
+        return *cached;
+    }
+    let img = spot_proxy(src, &frame, w, h);
     let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
-    let t = to_out.apply(*spot.points.first()?);
+    let t = to_out.apply(first);
     let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
     let avoid = avoid.map(|o| {
         let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
         ((b.x - a.x) as f32, (b.y - a.y) as f32)
     });
     let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
-    let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
-    Some(Point::new(n1.x - n0.x, n1.y - n0.y))
+    let res = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far).map(|d| {
+        let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
+        Point::new(n1.x - n0.x, n1.y - n0.y)
+    });
+    let mut picks = PICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    picks.push((pick_key, res));
+    if picks.len() > 64 {
+        picks.remove(0);
+    }
+    res
 }
 
 /// The most a window grows to take in the spots that touch it.

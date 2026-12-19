@@ -223,13 +223,14 @@ impl ColorOps {
             identity: false,
             chroma_only: false,
         };
-        ops.identity = ops.is_identity();
+        ops.identity = ops.vibrance == 0.0
+            && ops.saturation == 0.0
+            && !ops.mixer
+            && ops.points.is_empty()
+            && ops.bw.is_none()
+            && ops.grading.is_none();
         ops.chroma_only = !ops.mixer && ops.points.is_empty() && ops.bw.is_none();
         ops
-    }
-
-    pub fn is_identity(&self) -> bool {
-        self.vibrance == 0.0 && self.saturation == 0.0 && !self.mixer && self.points.is_empty() && self.bw.is_none() && self.grading.is_none()
     }
 
     /// Vibrance's skin protection (1 = none) of an OkLab colour whose chroma is `c0`.
@@ -247,6 +248,10 @@ impl ColorOps {
     }
 
     /// `local_sat` (−1..1) and `local_hue` (radians) come from masks.
+    pub fn is_identity(&self) -> bool {
+        self.identity
+    }
+
     #[inline]
     pub fn apply(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
         if self.identity && local_sat == 0.0 && local_hue == 0.0 {

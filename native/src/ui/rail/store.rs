@@ -72,6 +72,16 @@ pub fn write(profiles: &[Profile]) {
     }
 }
 
+pub fn write_soon(profiles: &[Profile]) {
+    let Some(path) = path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(profiles) {
+        crate::files::write_atomic_soon(path, text.into_bytes());
+    }
+}
+
 impl Profile {
     /// A saved tone curve: a profile that keeps the Tone curve and nothing else, which the curve menu lists.
     pub fn is_curve(&self) -> bool {
@@ -94,9 +104,11 @@ impl Profile {
 // why: a profile stores every engine group; film's settings travel separately as `film`
 pub fn build(name: &str, settings: &Settings, groups: Vec<String>, film: Option<Value>) -> Option<Profile> {
     let engine_groups: Vec<&String> = groups.iter().filter(|g| *g != "film").collect();
-    let partial = core::extract_profile(&settings.json(), &serde_json::to_string(&engine_groups).ok()?).ok()?;
+    let partial_str = core::extract_profile(&settings.json(), &serde_json::to_string(&engine_groups).ok()?).ok()?;
+    let mut partial: Value = serde_json::from_str(&partial_str).ok()?;
+    crate::ui::batch::sanitize_masks_for_transfer(&mut partial);
     let film = film.filter(|_| groups.iter().any(|g| g == "film"));
-    Some(Profile { id: new_id(), name: name.trim().to_string(), groups, partial: serde_json::from_str(&partial).ok()?, film, created_at: iso_now() })
+    Some(Profile { id: new_id(), name: name.trim().to_string(), groups, partial, film, created_at: iso_now() })
 }
 
 /// The profiles the rail shows.

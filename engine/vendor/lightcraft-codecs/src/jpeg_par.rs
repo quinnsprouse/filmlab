@@ -170,37 +170,46 @@ fn scaled_quant(base: &[u16; 64], quality: u8) -> [u16; 64] {
 /// Entropy-coded segment writer with 0xFF byte stuffing.
 struct Bits {
     out: Vec<u8>,
-    acc: u32,
+    acc: u64,
     n: u32,
 }
 
+const BITS_WORD: u32 = 32;
+
 impl Bits {
-    fn new() -> Bits {
-        Bits { out: Vec::new(), acc: 0, n: 0 }
+    fn with_capacity(bytes: usize) -> Bits {
+        Bits { out: Vec::with_capacity(bytes), acc: 0, n: 0 }
     }
     #[inline]
     fn put(&mut self, code: u32, len: u32) {
-        if len == 0 {
-            return;
-        }
-        self.acc = (self.acc << len) | (code & ((1 << len) - 1));
+        self.acc = (self.acc << len) | (u64::from(code) & ((1u64 << len) - 1));
         self.n += len;
-        while self.n >= 8 {
-            let b = (self.acc >> (self.n - 8)) as u8;
+        if self.n >= BITS_WORD {
+            self.n -= BITS_WORD;
+            let word = ((self.acc >> self.n) as u32).to_be_bytes();
+            if word.contains(&0xFF) {
+                self.stuffed(&word);
+            } else {
+                self.out.extend_from_slice(&word);
+            }
+            self.acc &= (1u64 << self.n) - 1;
+        }
+    }
+    fn stuffed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
             self.out.push(b);
             if b == 0xFF {
                 self.out.push(0);
             }
-            self.n -= 8;
         }
-        self.acc &= (1 << self.n) - 1;
     }
     /// Pad with 1-bits to a byte boundary.
     fn finish(mut self) -> Vec<u8> {
-        if self.n > 0 {
-            let pad = 8 - self.n;
-            self.put((1 << pad) - 1, pad);
-        }
+        let pad = (8 - self.n % 8) % 8;
+        self.acc = (self.acc << pad) | ((1u64 << pad) - 1);
+        self.n += pad;
+        let tail: Vec<u8> = (0..self.n / 8).rev().map(|k| (self.acc >> (k * 8)) as u8).collect();
+        self.stuffed(&tail);
         self.out
     }
 }
@@ -313,7 +322,7 @@ fn tokenize_block(q: &[i16; 64], pred: &mut i32, chroma: bool, out: &mut Vec<Tok
 
 /// Code a band's symbols with `tables` (indexed as in [`Token`]).
 fn write_tokens(tokens: &[Token], tables: &[Huff; 4]) -> Vec<u8> {
-    let mut w = Bits::new();
+    let mut w = Bits::with_capacity(tokens.len());
     for &t in tokens {
         let (s, table, n, bits) = (t & 0xFF, (t >> 8) & 3, (t >> 10) & 0xF, t >> 14);
         let (c, l) = tables[table as usize].code[s as usize];
@@ -323,30 +332,82 @@ fn write_tokens(tokens: &[Token], tables: &[Huff; 4]) -> Vec<u8> {
     w.finish()
 }
 
-/// Planar component samples (level-shifted to −128..127) with edge replication on read.
-struct Plane {
-    w: usize,
-    h: usize,
-    data: Vec<f32>,
+#[inline]
+fn fill_luma_block(data: &[u8], width: usize, height: usize, channels: usize, bx: usize, by: usize, gray: bool, out: &mut [f32; 64]) {
+    let (x0, y0) = (bx * 8, by * 8);
+    let stride = width * channels;
+    if x0 + 8 <= width && y0 + 8 <= height {
+        for y in 0..8 {
+            let row = &data[(y0 + y) * stride + x0 * channels..];
+            let dst = &mut out[y * 8..y * 8 + 8];
+            if gray {
+                for (x, slot) in dst.iter_mut().enumerate() {
+                    *slot = row[x * channels] as f32 - 128.0;
+                }
+            } else {
+                for (x, slot) in dst.iter_mut().enumerate() {
+                    let o = x * channels;
+                    *slot = 0.299 * row[o] as f32 + 0.587 * row[o + 1] as f32 + 0.114 * row[o + 2] as f32 - 128.0;
+                }
+            }
+        }
+        return;
+    }
+    for y in 0..8 {
+        let sy = (y0 + y).min(height - 1);
+        let row = &data[sy * stride..];
+        let dst = &mut out[y * 8..y * 8 + 8];
+        if gray {
+            for (x, slot) in dst.iter_mut().enumerate() {
+                let sx = (x0 + x).min(width - 1);
+                *slot = row[sx * channels] as f32 - 128.0;
+            }
+        } else {
+            for (x, slot) in dst.iter_mut().enumerate() {
+                let o = (x0 + x).min(width - 1) * channels;
+                *slot = 0.299 * row[o] as f32 + 0.587 * row[o + 1] as f32 + 0.114 * row[o + 2] as f32 - 128.0;
+            }
+        }
+    }
 }
 
-impl Plane {
-    #[inline]
-    fn block(&self, bx: usize, by: usize, out: &mut [f32; 64]) {
-        let (x0, y0) = (bx * 8, by * 8);
-        if x0 + 8 <= self.w && y0 + 8 <= self.h {
-            for y in 0..8 {
-                let i = (y0 + y) * self.w + x0;
-                out[y * 8..y * 8 + 8].copy_from_slice(&self.data[i..i + 8]);
-            }
-            return;
+#[inline]
+fn fill_444_blocks(data: &[u8], width: usize, height: usize, channels: usize, bx: usize, by: usize, yb: &mut [f32; 64], cb: &mut [f32; 64], cr: &mut [f32; 64]) {
+    let (x0, y0) = (bx * 8, by * 8);
+    let stride = width * channels;
+    let interior = x0 + 8 <= width && y0 + 8 <= height;
+    for y in 0..8 {
+        let sy = if interior { y0 + y } else { (y0 + y).min(height - 1) };
+        let row = &data[sy * stride..];
+        for x in 0..8 {
+            let sx = if interior { x0 + x } else { (x0 + x).min(width - 1) };
+            let o = sx * channels;
+            let (r, g, b) = (row[o] as f32, row[o + 1] as f32, row[o + 2] as f32);
+            let k = y * 8 + x;
+            yb[k] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+            cb[k] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+            cr[k] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
         }
-        for y in 0..8 {
-            let sy = (by * 8 + y).min(self.h - 1);
-            let row = &self.data[sy * self.w..(sy + 1) * self.w];
-            for x in 0..8 {
-                out[y * 8 + x] = row[(bx * 8 + x).min(self.w - 1)];
-            }
+    }
+}
+
+#[inline]
+fn fill_420_chroma_blocks(data: &[u8], width: usize, height: usize, channels: usize, mcu_x: usize, mcu_y: usize, cb: &mut [f32; 64], cr: &mut [f32; 64]) {
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let stride = width * channels;
+    let (cx0, cy0) = (mcu_x * 8, mcu_y * 8);
+    for y in 0..8 {
+        let cy = (cy0 + y).min(ch - 1);
+        let (y0, y1) = (2 * cy, (2 * cy + 1).min(height - 1));
+        let (r0, r1) = (&data[y0 * stride..], &data[y1 * stride..]);
+        for x in 0..8 {
+            let cx = (cx0 + x).min(cw - 1);
+            let (x0, x1) = (2 * cx * channels, (2 * cx + 1).min(width - 1) * channels);
+            let s = |k: usize| (r0[x0 + k] as f32 + r0[x1 + k] as f32 + r1[x0 + k] as f32 + r1[x1 + k] as f32) * 0.25;
+            let (r, g, b) = (s(0), s(1), s(2));
+            let k = y * 8 + x;
+            cb[k] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+            cr[k] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
         }
     }
 }
@@ -395,98 +456,43 @@ fn encode_with(
         (true, _) | (false, ChromaSubsampling::S444) => (1usize, 1usize),
         (false, _) => (2, 2),
     };
-    // colour conversion (JFIF YCbCr, full range, level-shifted) in one pass; chroma averaged 2×2 for 4:2:0
-    let n = width * height;
     #[cfg(feature = "parallel")]
     use rayon::prelude::*;
-    // 4:4:4: Y, Cb, Cr at full resolution in one pass; 4:2:0: Y here, chroma below straight from 2×2 RGB means
-    let ncomp = if gray || hs == 2 { 1 } else { 3 };
-    let mut full: Vec<Vec<f32>> = (0..ncomp).map(|_| vec![0f32; n]).collect();
-    {
-        let rows: Vec<(usize, Vec<&mut [f32]>)> = {
-            let mut its: Vec<_> = full.iter_mut().map(|p| p.chunks_mut(width)).collect();
-            (0..height).map_while(|y| Some((y, its.iter_mut().map(|it| it.next()).collect::<Option<_>>()?))).collect()
-        };
-        let conv = |(y, mut out): (usize, Vec<&mut [f32]>)| {
-            let src = &data[y * width * channels..(y + 1) * width * channels];
-            if gray {
-                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
-                    *o = p[0] as f32 - 128.0;
-                }
-                return;
-            }
-            if out.len() == 1 {
-                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
-                    *o = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32 - 128.0;
-                }
-                return;
-            }
-            for (x, p) in src.chunks_exact(channels).enumerate() {
-                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-                out[0][x] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                out[1][x] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                out[2][x] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-            }
-        };
-        #[cfg(feature = "parallel")]
-        rows.into_par_iter().for_each(conv);
-        #[cfg(not(feature = "parallel"))]
-        rows.into_iter().for_each(conv);
-    }
-    let mut it = full.into_iter();
-    let mut planes = vec![Plane { w: width, h: height, data: it.next().unwrap_or_default() }];
-    planes.extend(it.map(|c| Plane { w: width, h: height, data: c }));
-    if !gray && hs == 2 {
-        // conversion is linear: average RGB over 2×2 first, then convert once
-        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-        let (mut cb, mut cr) = (vec![0f32; cw * ch], vec![0f32; cw * ch]);
-        let down = |(cy, (ob, or)): (usize, (&mut [f32], &mut [f32]))| {
-            let (y0, y1) = (2 * cy, (2 * cy + 1).min(height - 1));
-            let (r0, r1) = (&data[y0 * width * channels..], &data[y1 * width * channels..]);
-            for cx in 0..cw {
-                let (x0, x1) = (2 * cx * channels, (2 * cx + 1).min(width - 1) * channels);
-                let s = |k: usize| (r0[x0 + k] as f32 + r0[x1 + k] as f32 + r1[x0 + k] as f32 + r1[x1 + k] as f32) * 0.25;
-                let (r, g, b) = (s(0), s(1), s(2));
-                ob[cx] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                or[cx] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-            }
-        };
-        #[cfg(feature = "parallel")]
-        cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw)).enumerate().for_each(down);
-        #[cfg(not(feature = "parallel"))]
-        cb.chunks_mut(cw).zip(cr.chunks_mut(cw)).enumerate().for_each(down);
-        planes.push(Plane { w: cw, h: ch, data: cb });
-        planes.push(Plane { w: cw, h: ch, data: cr });
-    }
-
     let ql = scaled_quant(&Q_LUMA, quality);
     let qc = scaled_quant(&Q_CHROMA, quality);
     let (rl, rc) = (recip_table(&ql), recip_table(&qc));
     let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
     let (mx, my) = (width.div_ceil(mcu_w), height.div_ceil(mcu_h));
-    // restart interval: whole MCU rows per band, ≤ 65535 MCUs, enough bands to keep all cores busy
     let rows_per_band = (my / 64).clamp(1, (65_535 / mx.max(1)).max(1));
     let bands: Vec<usize> = (0..my.div_ceil(rows_per_band)).collect();
-    // first pass: each band's quantized blocks as symbols, with their counts per table (DC
-    // prediction restarts per band, as the restart markers say)
     let tokenize_band = |band: &usize| -> (Vec<Token>, [Freq; 4]) {
-        let (mut blk, mut q) = ([0f32; 64], [0i16; 64]);
+        let (mut blk, mut cb, mut cr, mut q) = ([0f32; 64], [0f32; 64], [0f32; 64], [0i16; 64]);
         let (mut tokens, mut freq) = (Vec::new(), [[0u64; 256]; 4]);
         let mut pred = [0i32; 3];
         for mcu_y in band * rows_per_band..((band + 1) * rows_per_band).min(my) {
             for mcu_x in 0..mx {
-                for vy in 0..vs {
-                    for hx in 0..hs {
-                        planes[0].block(mcu_x * hs + hx, mcu_y * vs + vy, &mut blk);
-                        fdct_quant(&blk, &rl, &mut q);
-                        tokenize_block(&q, &mut pred[0], false, &mut tokens, &mut freq);
+                if !gray && hs == 1 {
+                    fill_444_blocks(data, width, height, channels, mcu_x, mcu_y, &mut blk, &mut cb, &mut cr);
+                    fdct_quant(&blk, &rl, &mut q);
+                    tokenize_block(&q, &mut pred[0], false, &mut tokens, &mut freq);
+                    fdct_quant(&cb, &rc, &mut q);
+                    tokenize_block(&q, &mut pred[1], true, &mut tokens, &mut freq);
+                    fdct_quant(&cr, &rc, &mut q);
+                    tokenize_block(&q, &mut pred[2], true, &mut tokens, &mut freq);
+                } else {
+                    for vy in 0..vs {
+                        for hx in 0..hs {
+                            fill_luma_block(data, width, height, channels, mcu_x * hs + hx, mcu_y * vs + vy, gray, &mut blk);
+                            fdct_quant(&blk, &rl, &mut q);
+                            tokenize_block(&q, &mut pred[0], false, &mut tokens, &mut freq);
+                        }
                     }
-                }
-                if !gray {
-                    for (plane, pred) in planes.iter().zip(pred.iter_mut()).take(3).skip(1) {
-                        plane.block(mcu_x, mcu_y, &mut blk);
-                        fdct_quant(&blk, &rc, &mut q);
-                        tokenize_block(&q, pred, true, &mut tokens, &mut freq);
+                    if !gray {
+                        fill_420_chroma_blocks(data, width, height, channels, mcu_x, mcu_y, &mut cb, &mut cr);
+                        fdct_quant(&cb, &rc, &mut q);
+                        tokenize_block(&q, &mut pred[1], true, &mut tokens, &mut freq);
+                        fdct_quant(&cr, &rc, &mut q);
+                        tokenize_block(&q, &mut pred[2], true, &mut tokens, &mut freq);
                     }
                 }
             }
@@ -497,7 +503,6 @@ fn encode_with(
     let tokenized: Vec<(Vec<Token>, [Freq; 4])> = bands.par_iter().map(tokenize_band).collect();
     #[cfg(not(feature = "parallel"))]
     let tokenized: Vec<(Vec<Token>, [Freq; 4])> = bands.iter().map(tokenize_band).collect();
-    drop(planes);
     // the tables: DC luma, AC luma, DC chroma, AC chroma
     let tables: [([u8; 16], Vec<u8>); 4] = if optimize {
         let mut total = [[0u64; 256]; 4];
@@ -755,5 +760,45 @@ mod tests {
         assert!(lo.len() < hi.len());
         let px = jpeg_decoder::Decoder::new(&hi[..]).decode().unwrap();
         assert!(psnr(&src, &px) > 35.0);
+    }
+}
+#[cfg(test)]
+mod bits_tests {
+    use super::*;
+
+    fn bit_by_bit(codes: &[(u32, u32)]) -> Vec<u8> {
+        let mut bits: Vec<bool> = codes.iter().flat_map(|&(code, len)| (0..len).rev().map(move |k| (code >> k) & 1 == 1)).collect();
+        while bits.len() % 8 != 0 {
+            bits.push(true);
+        }
+        let mut out = Vec::new();
+        for byte in bits.chunks(8) {
+            let b = byte.iter().fold(0u8, |acc, &bit| (acc << 1) | u8::from(bit));
+            out.push(b);
+            if b == 0xFF {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn word_writer_matches_a_bit_by_bit_writer() {
+        let mut seed = 99u32;
+        for count in [0usize, 1, 3, 17, 1_000, 20_000] {
+            let codes: Vec<(u32, u32)> = (0..count)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let len = if i % 9 == 0 { 0 } else { 1 + (seed >> 28) % 16 };
+                    let code = if i % 5 == 0 { u32::MAX } else { seed >> 3 };
+                    (code & ((1u32 << len) - 1), len)
+                })
+                .collect();
+            let mut w = Bits::with_capacity(0);
+            for &(code, len) in &codes {
+                w.put(code, len);
+            }
+            assert_eq!(w.finish(), bit_by_bit(&codes), "{count} codes");
+        }
     }
 }

@@ -94,7 +94,7 @@ impl Driver {
             if self.read(cx, &done).unwrap_or(false) {
                 return true;
             }
-            self.pause(cx, 50).await;
+            self.pause(cx, 8).await;
         }
         false
     }

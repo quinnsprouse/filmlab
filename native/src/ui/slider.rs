@@ -169,9 +169,13 @@ impl Interaction {
         active && (self.hovered || self.dragging)
     }
 
-    pub(super) fn set_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) -> bool {
+        if self.dragging == dragging {
+            return false;
+        }
         self.dragging = dragging;
         cx.notify();
+        true
     }
 }
 
@@ -223,17 +227,21 @@ pub(super) fn tracked(row: Stateful<Div>, state: &Entity<Interaction>) -> Statef
     let (hover, release, end) = (state.clone(), state.clone(), state.clone());
     row.on_hover(move |over, _, cx| {
         hover.update(cx, |s, cx| {
-            s.hovered = *over;
-            cx.notify();
+            if s.hovered != *over {
+                s.hovered = *over;
+                cx.notify();
+            }
         })
     })
     .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-        release.update(cx, |s, cx| s.set_dragging(false, cx));
-        released(cx);
+        if release.update(cx, |s, cx| s.set_dragging(false, cx)) {
+            released(cx);
+        }
     })
     .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-        end.update(cx, |s, cx| s.set_dragging(false, cx));
-        released(cx);
+        if end.update(cx, |s, cx| s.set_dragging(false, cx)) {
+            released(cx);
+        }
     })
 }
 

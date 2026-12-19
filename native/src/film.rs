@@ -1,3 +1,4 @@
+pub use filmlab_engine::darkroom::{Format as PhysicalFormat, OutputMode as PhysicalMode, Paper as PhysicalPaper, PhysicalRequest, Stock as PhysicalStock};
 pub use filmlab_engine::grain::Structure;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,17 +67,25 @@ fn one() -> f64 {
     1.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilmSettings {
     pub negative: Option<String>,
     pub print: Option<String>,
     pub utility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<PhysicalRequest>,
     pub halation: Halation,
     pub grain: Grain,
     #[serde(default = "nan")]
     pub blur: f64,
     #[serde(default)]
     pub dust: Option<Dust>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -159,10 +168,12 @@ impl Default for FilmSettings {
             negative: None,
             print: None,
             utility: None,
+            physical: None,
             halation: Halation::stock(Gauge::default()),
             grain: Gauge::default().grain(),
             blur: Gauge::default().blur(),
             dust: Some(STOCK_DUST),
+            bypass: false,
         }
     }
 }
@@ -172,8 +183,26 @@ impl FilmSettings {
         serde_json::from_value(value.clone()).ok()
     }
 
+    pub fn has_look(&self) -> bool {
+        self.physical.is_some() || (self.negative.is_some() && self.print.is_some())
+    }
+
     pub fn is_on(&self) -> bool {
-        self.negative.is_some() && self.print.is_some()
+        !self.bypass && self.has_look()
+    }
+
+    pub fn active_physical(&self) -> Option<PhysicalRequest> {
+        if self.bypass { None } else { self.physical }
+    }
+
+    pub fn physical_for(&self, stock: Option<PhysicalStock>) -> PhysicalRequest {
+        match (self.physical, stock) {
+            (None, choice) => choice.unwrap_or(PhysicalStock::Gold200).preset(),
+            (Some(prev), Some(stock)) if stock != prev.stock => {
+                PhysicalRequest { depth_sculpt: prev.depth_sculpt, auto_print: prev.auto_print, ..stock.preset() }
+            }
+            (Some(prev), _) => prev,
+        }
     }
 
     // why: photos edited before FilmVision's grain and dust were identified stored a different grain shape
@@ -216,7 +245,7 @@ impl FilmSettings {
     }
 
     pub fn luts(&self) -> Vec<String> {
-        if !self.is_on() {
+        if !self.is_on() || self.physical.is_some() {
             return Vec::new();
         }
         [&self.negative, &self.print, &self.utility].into_iter().flatten().cloned().collect()
@@ -230,12 +259,29 @@ impl FilmSettings {
 /// The film a look applied at `t` (1 = fully) leaves, the way LightCraft blends a look's other settings: the stocks
 /// and switches from whichever side `t` is nearer, the texture's amounts in between, an unfilmed photo having none.
 pub fn blend(target: Option<&FilmSettings>, source: Option<&FilmSettings>, t: f64) -> Option<FilmSettings> {
-    let on = |f: Option<&FilmSettings>| f.filter(|f| f.is_on()).map(FilmSettings::normalized);
-    let (a, b) = (on(target), on(source));
+    let (a, b) = (render_film(target), render_film(source));
     if (t - 1.0).abs() < 1e-9 {
         return b;
     }
     let mut out = if t >= 0.5 { b.clone() } else { a.clone() }?;
+    if let Some(mut p) = out.physical {
+        let base = a.as_ref().and_then(|f| f.physical).unwrap_or_default();
+        let goal = b.as_ref().and_then(|f| f.physical).unwrap_or_default();
+        let mix_f32 = |x: f32, y: f32, lo: f32, hi: f32| (x + (y - x) * t as f32).clamp(lo, hi);
+        p.film_ev = mix_f32(base.film_ev, goal.film_ev, -2.0, 3.0);
+        p.push_stops = mix_f32(base.push_stops, goal.push_stops, -2.0, 3.0);
+        p.enlarger_ev = mix_f32(base.enlarger_ev, goal.enlarger_ev, -3.0, 3.0);
+        p.paper_grade = mix_f32(base.paper_grade, goal.paper_grade, 0.5, 1.8);
+        for c in 0..3 {
+            p.enlarger_cmy[c] = mix_f32(base.enlarger_cmy[c], goal.enlarger_cmy[c], -50.0, 50.0);
+        }
+        p.depth_sculpt = mix_f32(base.depth_sculpt, goal.depth_sculpt, 0.0, 1.0);
+        p.halation = mix_f32(base.halation, goal.halation, 0.0, 2.0);
+        p.grain = mix_f32(base.grain, goal.grain, 0.0, 2.0);
+        p.lens_character = mix_f32(base.lens_character, goal.lens_character, 0.0, 2.0);
+        out.physical = Some(p);
+        return Some(out);
+    }
     let bare = |f: &FilmSettings| FilmSettings { halation: Halation { amount: 0.0, ..f.halation }, grain: Grain { amount: 0.0, ..f.grain }, blur: 0.0, ..f.clone() };
     let (from, to) = (a.unwrap_or_else(|| bare(&out)), b.unwrap_or_else(|| bare(&out)));
     let mix = |x: f64, y: f64, lo: f64, hi: f64| (x + (y - x) * t).clamp(lo, hi);

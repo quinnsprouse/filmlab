@@ -47,23 +47,25 @@ pub const HDR_BANDS: [[u8; 3]; 4] = [[255, 214, 92], [255, 150, 40], [235, 64, 5
 /// How [`Overlay::Mask`] draws the mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskView {
-    /// The photo with the mask tinted in the overlay colour.
     #[default]
     Color,
-    /// A black-and-white photo with the mask tinted in the overlay colour.
     ColorOnBw,
-    /// The photo where the mask is, black elsewhere.
     ImageOnBlack,
-    /// The photo where the mask is, white elsewhere.
     ImageOnWhite,
-    /// The mask itself: white on black.
     WhiteOnBlack,
+    Contour,
 }
 
 impl MaskView {
-    pub const ALL: [MaskView; 5] = [MaskView::Color, MaskView::ColorOnBw, MaskView::ImageOnBlack, MaskView::ImageOnWhite, MaskView::WhiteOnBlack];
+    pub const ALL: [MaskView; 6] = [
+        MaskView::Color,
+        MaskView::ColorOnBw,
+        MaskView::ImageOnBlack,
+        MaskView::ImageOnWhite,
+        MaskView::WhiteOnBlack,
+        MaskView::Contour,
+    ];
 
-    /// Stable name (control channel, settings).
     pub fn name(self) -> &'static str {
         match self {
             MaskView::Color => "color",
@@ -71,6 +73,7 @@ impl MaskView {
             MaskView::ImageOnBlack => "imageOnBlack",
             MaskView::ImageOnWhite => "imageOnWhite",
             MaskView::WhiteOnBlack => "whiteOnBlack",
+            MaskView::Contour => "contour",
         }
     }
 
@@ -81,6 +84,7 @@ impl MaskView {
             MaskView::ImageOnBlack => "Image on Black",
             MaskView::ImageOnWhite => "Image on White",
             MaskView::WhiteOnBlack => "White on Black",
+            MaskView::Contour => "Contour",
         }
     }
 
@@ -215,11 +219,42 @@ pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>,
     }
 }
 
-/// Draw mask alpha `a` over `img` as `view`.
 pub fn mask_view(img: &mut Rgba8, a: &Plane, view: MaskView, color: [u8; 3], opacity: u8) {
     let op = opacity.min(100) as f32 / 100.0;
     let col = color.map(|c| c as f32);
-    let w = img.width;
+    let (w, h) = (img.width, img.height);
+    if view == MaskView::Contour {
+        for_rows(&mut img.data, w, |y, row| {
+            let inside = |x: usize, y: usize| a.data[y * w + x] >= 0.5;
+            for (x, px) in row.iter_mut().enumerate() {
+                let cur = inside(x, y);
+                let mut border = false;
+                let mut halo = false;
+                if (x > 0 && inside(x - 1, y) != cur)
+                    || (x + 1 < w && inside(x + 1, y) != cur)
+                    || (y > 0 && inside(x, y - 1) != cur)
+                    || (y + 1 < h && inside(x, y + 1) != cur)
+                {
+                    border = cur;
+                    halo = !cur;
+                }
+                let p = [px[0] as f32, px[1] as f32, px[2] as f32];
+                let out = if border {
+                    [255.0, 255.0, 255.0]
+                } else if halo {
+                    p.map(|v| v * 0.25)
+                } else if op > 0.0 {
+                    let av = a.data[y * w + x].clamp(0.0, 1.0);
+                    std::array::from_fn(|c| p[c] + (col[c] - p[c]) * av * op)
+                } else {
+                    p
+                };
+                let o = out.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                *px = [o[0], o[1], o[2], 255];
+            }
+        });
+        return;
+    }
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let a = a.data[y * w + x].clamp(0.0, 1.0);
@@ -231,6 +266,7 @@ pub fn mask_view(img: &mut Rgba8, a: &Plane, view: MaskView, color: [u8; 3], opa
                 MaskView::ImageOnBlack => p.map(|v| v * a),
                 MaskView::ImageOnWhite => p.map(|v| v * a + 255.0 * (1.0 - a)),
                 MaskView::WhiteOnBlack => [255.0 * a; 3],
+                MaskView::Contour => p,
             };
             let o = out.map(|v| v.round().clamp(0.0, 255.0) as u8);
             *px = [o[0], o[1], o[2], 255];
@@ -405,7 +441,7 @@ mod tests {
         let (k, v) = o.to_parts();
         assert_eq!(Overlay::from_parts(k, v), o);
         assert_ne!(o.key(), Overlay::Mask { id: 513, view: MaskView::Color, color: [12, 200, 255], opacity: 65 }.key());
-        assert_eq!(MaskView::WhiteOnBlack.next(), MaskView::Color);
+        assert_eq!(MaskView::Contour.next(), MaskView::Color);
         assert_eq!(MaskView::parse("colorOnBw"), Some(MaskView::ColorOnBw));
     }
 

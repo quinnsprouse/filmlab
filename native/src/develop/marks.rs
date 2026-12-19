@@ -22,7 +22,7 @@ pub fn changed(before: &Flat, after: &Flat, by_agent: bool) -> Vec<String> {
     after
         .iter()
         .filter(|(id, v)| before.get(*id) != Some(*v) && !(v.is_null() && !before.contains_key(*id)))
-        .filter(|(id, _)| !by_agent || had_film || !id.starts_with("film.") || matches!(id.as_str(), "film.negative" | "film.print" | "film.utility"))
+        .filter(|(id, _)| !by_agent || had_film || !id.starts_with("film.") || matches!(id.as_str(), "film.negative" | "film.print" | "film.utility" | "film.physical.stock"))
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -76,12 +76,17 @@ pub struct Replay(Vec<Replayed>);
 impl Replay {
     /// The flattened edit and marks at `index`; `flat` is that step's flattened edit when the caller has it.
     pub fn at(&mut self, history: &[Step], index: usize, flat: Option<Arc<Flat>>) -> Option<(Arc<Flat>, Marks)> {
+        self.extend(history, index, flat);
+        self.0.get(index).map(|r| (r.flat.clone(), r.marks.clone()))
+    }
+
+    pub fn extend(&mut self, history: &[Step], index: usize, flat: Option<Arc<Flat>>) {
         let valid = self.0.iter().zip(history).take_while(|(r, s)| r.at == s.at && r.key == s.key).count();
         self.0.truncate(valid);
         let mut flat = flat;
         while self.0.len() <= index {
             let i = self.0.len();
-            let step = history.get(i)?;
+            let Some(step) = history.get(i) else { return };
             let now = if i == index { flat.take() } else { None }.unwrap_or_else(|| Arc::new(flatten(&step.settings, step.film.as_ref())));
             let mut marks = Marks::new();
             if let Some(previous) = self.0.last() {
@@ -91,6 +96,11 @@ impl Replay {
             }
             self.0.push(Replayed { key: step.key.clone(), at: step.at, flat: now, marks });
         }
-        self.0.get(index).map(|r| (r.flat.clone(), r.marks.clone()))
+    }
+
+    pub fn forget_first(&mut self, history: &[Step], count: usize) {
+        self.extend(history, count, None);
+        let replayed = count.min(self.0.len());
+        self.0.drain(..replayed);
     }
 }

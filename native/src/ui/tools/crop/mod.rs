@@ -28,6 +28,8 @@ pub struct State {
     cursor: CursorStyle,
     leveling: level::Leveling,
     guide: guides::Guide,
+    guided_drawing: bool,
+    guide_drag: Option<(geometry::Vec2, geometry::Vec2)>,
 }
 
 pub fn shows_level_grid(app: &FilmlabApp) -> bool {

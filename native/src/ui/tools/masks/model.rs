@@ -73,21 +73,27 @@ pub enum CreateKind {
     Brush,
     LuminanceRange,
     ColorRange,
+    DepthRange,
     Subject,
     Sky,
     Background,
+    Object,
+    Prompt,
 }
 
 impl CreateKind {
-    pub const ALL: [CreateKind; 8] = [
+    pub const ALL: [CreateKind; 11] = [
         CreateKind::Linear,
         CreateKind::Radial,
         CreateKind::Brush,
         CreateKind::LuminanceRange,
         CreateKind::ColorRange,
+        CreateKind::DepthRange,
         CreateKind::Subject,
         CreateKind::Sky,
         CreateKind::Background,
+        CreateKind::Object,
+        CreateKind::Prompt,
     ];
 
     pub fn key(self) -> &'static str {
@@ -97,9 +103,12 @@ impl CreateKind {
             CreateKind::Brush => "brush",
             CreateKind::LuminanceRange => "luminanceRange",
             CreateKind::ColorRange => "colorRange",
+            CreateKind::DepthRange => "depthRange",
             CreateKind::Subject => "subject",
             CreateKind::Sky => "sky",
             CreateKind::Background => "background",
+            CreateKind::Object => "object",
+            CreateKind::Prompt => "prompt",
         }
     }
 
@@ -110,9 +119,12 @@ impl CreateKind {
             CreateKind::Brush => "Brush",
             CreateKind::LuminanceRange => "Luminance range",
             CreateKind::ColorRange => "Color range",
+            CreateKind::DepthRange => "Depth range",
             CreateKind::Subject => "Subject",
             CreateKind::Sky => "Sky",
             CreateKind::Background => "Background",
+            CreateKind::Object => "Object",
+            CreateKind::Prompt => "Describe",
         }
     }
 
@@ -123,9 +135,12 @@ impl CreateKind {
             CreateKind::Brush => "Brush",
             CreateKind::LuminanceRange => "Luminance",
             CreateKind::ColorRange => "Color",
+            CreateKind::DepthRange => "Depth",
             CreateKind::Subject => "Subject",
             CreateKind::Sky => "Sky",
             CreateKind::Background => "Backdrop",
+            CreateKind::Object => "Object",
+            CreateKind::Prompt => "Describe",
         }
     }
 
@@ -136,9 +151,12 @@ impl CreateKind {
             CreateKind::Brush => "paint-brush01",
             CreateKind::LuminanceRange => "sliders-horizontal",
             CreateKind::ColorRange => "color-picker",
+            CreateKind::DepthRange => "image01",
             CreateKind::Subject => "user",
             CreateKind::Sky => "sun01",
             CreateKind::Background => "mountain",
+            CreateKind::Object => "zoom-in-area",
+            CreateKind::Prompt => "search01",
         }
     }
 
@@ -170,6 +188,17 @@ pub struct Luminance {
 }
 
 #[derive(Clone, Debug)]
+pub struct DepthRange {
+    pub lo: f64,
+    pub hi: f64,
+    pub feather: f64,
+}
+
+impl DepthRange {
+    pub const SUBJECT_PLANE: DepthRange = DepthRange { lo: 0.0, hi: 0.45, feather: 0.12 };
+}
+
+#[derive(Clone, Debug)]
 pub struct ColorRange {
     pub samples: Vec<[f64; 3]>,
     pub refine: f64,
@@ -182,9 +211,12 @@ pub enum Shape {
     Brush { strokes: usize },
     Luminance(Luminance),
     Color(ColorRange),
+    Depth(DepthRange),
     Subject,
     Sky,
     Background,
+    Object { hint: Vec<Pt>, exclude: Vec<Pt>, edge: f64 },
+    Prompt { text: String, edge: f64 },
     Other(String),
 }
 
@@ -196,15 +228,19 @@ impl Shape {
             Shape::Brush { .. } => CreateKind::Brush,
             Shape::Luminance(_) => CreateKind::LuminanceRange,
             Shape::Color(_) => CreateKind::ColorRange,
+            Shape::Depth(_) => CreateKind::DepthRange,
             Shape::Subject => CreateKind::Subject,
             Shape::Sky => CreateKind::Sky,
             Shape::Background => CreateKind::Background,
+            Shape::Object { .. } => CreateKind::Object,
+            Shape::Prompt { .. } => CreateKind::Prompt,
             Shape::Other(_) => return None,
         })
     }
 
     pub fn label(&self) -> String {
         match self {
+            Shape::Prompt { text, .. } if !text.is_empty() => format!("“{text}”"),
             Shape::Other(name) => name.clone(),
             shape => shape.kind().map(|kind| kind.label().to_string()).unwrap_or_default(),
         }
@@ -217,9 +253,17 @@ impl Shape {
             Shape::Brush { strokes } => json!({"kind": "brush", "strokes": strokes}),
             Shape::Luminance(l) => json!({"kind": "luminanceRange", "lo": l.lo, "hi": l.hi, "lo_feather": l.lo_feather, "hi_feather": l.hi_feather}),
             Shape::Color(c) => json!({"kind": "colorRange", "samples": c.samples, "refine": c.refine}),
+            Shape::Depth(d) => json!({"kind": "depthRange", "lo": d.lo, "hi": d.hi, "feather": d.feather}),
             Shape::Subject => json!({"kind": "subject"}),
             Shape::Sky => json!({"kind": "sky"}),
             Shape::Background => json!({"kind": "background"}),
+            Shape::Object { hint, exclude, edge } => json!({
+                "kind": "object",
+                "hint": hint.iter().map(|p| p.json()).collect::<Vec<_>>(),
+                "exclude": exclude.iter().map(|p| p.json()).collect::<Vec<_>>(),
+                "edge": edge,
+            }),
+            Shape::Prompt { text, edge } => json!({"kind": "prompt", "text": text, "edge": edge}),
             Shape::Other(name) => json!({"kind": "other", "name": name}),
         }
     }
@@ -271,6 +315,21 @@ fn pt(value: Option<&Value>, fallback: Pt) -> Pt {
     }
 }
 
+fn pts_list(value: Option<&Value>) -> Vec<Pt> {
+    let Some(list) = value.and_then(Value::as_array) else { return Vec::new() };
+    list.iter()
+        .filter_map(|p| {
+            if let Some(arr) = p.as_array().filter(|a| a.len() >= 2) {
+                Some(Pt::new(num(arr.first(), 0.0), num(arr.get(1), 0.0)))
+            } else if p.is_object() {
+                Some(Pt::new(num(p.get("x"), 0.0), num(p.get("y"), 0.0)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn samples(value: Option<&Value>) -> Vec<[f64; 3]> {
     let Some(list) = value.and_then(Value::as_array) else { return Vec::new() };
     list.iter()
@@ -304,9 +363,19 @@ fn parse_shape(value: Option<&Value>) -> Shape {
         Some("subject") => Shape::Subject,
         Some("sky") => Shape::Sky,
         Some("background") => Shape::Background,
-        Some("object") => Shape::Other("Object".into()),
-        Some("prompt") => Shape::Other("Described object".into()),
-        Some("depthRange") => Shape::Other("Depth range".into()),
+        Some("object") => Shape::Object {
+            hint: pts_list(v.get("hint")),
+            exclude: pts_list(v.get("exclude")),
+            edge: num(v.get("edge"), 0.0),
+        },
+        Some("prompt") => Shape::Prompt {
+            text: v.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+            edge: num(v.get("edge"), 0.0),
+        },
+        Some("depthRange") => {
+            let plane = DepthRange::SUBJECT_PLANE;
+            Shape::Depth(DepthRange { lo: num(v.get("lo"), plane.lo), hi: num(v.get("hi"), plane.hi), feather: num(v.get("feather"), plane.feather) })
+        }
         Some("people") => Shape::Other("People".into()),
         Some("landscape") => Shape::Other("Landscape".into()),
         _ => Shape::Other("Component".into()),

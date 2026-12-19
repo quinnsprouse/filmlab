@@ -14,6 +14,7 @@ use crate::RawError;
 
 // why: Filmlab: most DNGs' frame decoded in parallel, bit for bit the same (see the module)
 mod parallel;
+mod restarts;
 
 /// A decoded lossless-JPEG frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,10 +671,32 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
         .iter()
         .map(|&t| h.tables.get(t).and_then(Option::as_ref).ok_or_else(|| err("scan uses an undefined Huffman table")))
         .collect::<Result<_, RawError>>()?;
-    // why: Filmlab: a one-table predictor-1 frame without restarts (most DNGs) decodes in parallel, the same samples
-    if let Some(data) = parallel::decode(&h, entropy, &tables, total) {
-        return Ok(Frame { width: w, height: ht, components: nc, precision: h.precision, predictor: h.predictor, point_transform: h.pt, data });
+    // why: Filmlab: a one-table predictor-1 frame without restarts (most DNGs) decodes in parallel, the same samples,
+    // and so do the restart intervals of a frame that has them
+    let parallel = parallel::decode(&h, entropy, &tables, total).or_else(|| restarts::decode(&h, entropy, &tables, total));
+    let data = match parallel {
+        Some(data) => data,
+        None => decode_serial(&h, entropy, &tables, total)?,
+    };
+    Ok(Frame { width: w, height: ht, components: nc, precision: h.precision, predictor: h.predictor, point_transform: h.pt, data })
+}
+
+/// The predicted sample from its left (`ra`), upper (`rb`) and upper-left (`rc`) neighbours (T.81 Table H.1).
+#[inline]
+fn predicted(predictor: u8, ra: i32, rb: i32, rc: i32) -> i32 {
+    match predictor {
+        1 => ra,
+        2 => rb,
+        3 => rc,
+        4 => ra + rb - rc,
+        5 => ra + ((rb - rc) >> 1),
+        6 => rb + ((ra - rc) >> 1),
+        _ => (ra + rb) >> 1,
     }
+}
+
+fn decode_serial(h: &Header, entropy: &[u8], tables: &[&Huffman], total: usize) -> Result<Vec<u16>, RawError> {
+    let (w, ht, nc) = (h.width, h.height, h.comps.len());
     let mut out = vec![0u16; total];
     let mut br = BitReader::new(entropy);
     let init = 1i32 << (h.precision - h.pt - 1);
@@ -708,18 +731,7 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
                 } else if x == 0 || pred == 0 {
                     if pred == 0 { 0 } else { prev[i] as i32 }
                 } else {
-                    let ra = cur[i - nc] as i32;
-                    let rb = prev[i] as i32;
-                    let rc = prev[i - nc] as i32;
-                    match pred {
-                        1 => ra,
-                        2 => rb,
-                        3 => rc,
-                        4 => ra + rb - rc,
-                        5 => ra + ((rb - rc) >> 1),
-                        6 => rb + ((ra - rc) >> 1),
-                        _ => (ra + rb) >> 1,
-                    }
+                    predicted(pred, cur[i - nc] as i32, prev[i] as i32, prev[i - nc] as i32)
                 };
                 let ssss = tables[c].decode(&mut br)?;
                 let diff = diff_value(&mut br, ssss);
@@ -737,7 +749,7 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
             *v <<= h.pt;
         }
     }
-    Ok(Frame { width: w, height: ht, components: nc, precision: h.precision, predictor: pred, point_transform: h.pt, data: out })
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------ encoder

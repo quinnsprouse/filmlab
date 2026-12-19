@@ -1,4 +1,6 @@
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::AsyncApp;
 use serde::Deserialize;
@@ -61,7 +63,7 @@ pub async fn status(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Va
         "app" => operate(hub, driver, cx, "status", json!({})).await,
         "state" => {
             let out = operate(hub, driver, cx, "get_edit", json!({"photo": photo})).await?;
-            let state = hub.peek(driver, cx, photo.as_deref(), |e| digest(e.id, &e.settings, e.film))?;
+            let state = hub.peek(driver, cx, photo.as_deref(), |e| digest(e.id, &e.settings(), e.film))?;
             let mut edit: Value = serde_json::from_str(&out.text).map_err(|e| e.to_string())?;
             edit["state"] = json!(state);
             Ok(Output::json(edit))
@@ -80,18 +82,17 @@ struct Act {
     args: Option<Value>,
 }
 
-pub async fn photos(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Value) -> Answer {
+pub async fn photos(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Value, cancel: Arc<AtomicBool>) -> Answer {
     let p: Act = args(value)?;
     let given = given(p.args);
-    let op = match p.action.as_str() {
-        "folder" => "open_folder",
-        "list" => "list_photos",
-        "flags" => "set_flags",
-        "open" => "open_photo",
-        "export" => "export",
-        other => return Err(format!("unknown action {other}; folder, list, flags, open or export (guide schema photos.<action>)")),
-    };
-    operate(hub, driver, cx, op, given).await
+    match p.action.as_str() {
+        "folder" => operate(hub, driver, cx, "open_folder", given).await,
+        "list" => operate(hub, driver, cx, "list_photos", given).await,
+        "flags" => operate(hub, driver, cx, "set_flags", given).await,
+        "open" => operate(hub, driver, cx, "open_photo", given).await,
+        "export" => super::export::export(driver, cx, given, cancel).await,
+        other => Err(format!("unknown action {other}; folder, list, flags, open or export (guide schema photos.<action>)")),
+    }
 }
 
 pub async fn view(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Value) -> Answer {
@@ -147,9 +148,15 @@ pub async fn look(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Valu
     let mut p: Look = args(value)?;
     let allowed: &[&str] = match p.mode.as_str() {
         "preview" | "trials" => &["quality"],
-        "compare" => &["values", "curve", "detail"],
+        "compare" => &["values", "curve", "detail", "mask", "patch", "channel", "overlay", "focus", "format"],
+        "mask" => &["id", "trial", "component", "overlay", "focus", "format", "detail"],
+        "people" => &["labels"],
+        "depth" => &["points", "map"],
         _ => &[],
     };
+    if ["mask", "people", "depth"].contains(&p.mode.as_str()) && p.photo.as_ref().is_some_and(Value::is_array) {
+        return Err(format!("look {} reads one photo; give photo one id", p.mode));
+    }
     let extra = only_args(p.args.take(), allowed, &format!("look {}", p.mode))?;
     if p.scopes.as_ref().is_some_and(Vec::is_empty) {
         return Err("scopes is empty: name the scopes, or leave scopes out for every number".into());
@@ -173,13 +180,30 @@ pub async fn look(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Valu
         }
         "compare" => {
             p.only("compare", &[("scopes", p.scopes.is_some()), ("try", p.tries.is_some())])?;
-            ("compare", json!({"photo": p.photo, "from": p.from, "to": p.to, "region": p.region, "max_edge": edge, "image": p.image, "values": extra["values"], "curve": extra["curve"], "detail": extra["detail"]}))
+            let mut call = json!({"photo": p.photo, "from": p.from, "to": p.to, "region": p.region, "max_edge": edge, "image": p.image});
+            if let (Value::Object(call), Value::Object(extra)) = (&mut call, extra) {
+                call.extend(extra);
+            }
+            ("compare", call)
+        }
+        "mask" => {
+            p.only("mask", &[("scopes", p.scopes.is_some()), ("from", p.from.is_some()), ("image", p.image.is_some()), ("try", p.tries.is_some())])?;
+            let call = laid(json!({"photo": p.photo, "to": p.to, "region": p.region, "max_edge": edge}), extra, "args")?;
+            ("mask_view", call)
+        }
+        "people" => {
+            p.only("people", &[("region", p.region.is_some()), ("scopes", p.scopes.is_some()), ("from", p.from.is_some()), ("to", p.to.is_some()), ("image", p.image.is_some()), ("try", p.tries.is_some())])?;
+            ("people", laid(json!({"photo": p.photo, "max_edge": edge}), extra, "args")?)
+        }
+        "depth" => {
+            p.only("depth", &[("scopes", p.scopes.is_some()), ("from", p.from.is_some()), ("to", p.to.is_some()), ("image", p.image.is_some()), ("try", p.tries.is_some())])?;
+            ("depth", laid(json!({"photo": p.photo, "region": p.region, "max_edge": edge}), extra, "args")?)
         }
         "screenshot" => {
             p.only("screenshot", &[("photo", p.photo.is_some()), ("region", p.region.is_some()), ("scopes", p.scopes.is_some()), ("try", p.tries.is_some()), ("from", p.from.is_some()), ("to", p.to.is_some()), ("image", p.image.is_some())])?;
             ("screenshot", json!({"max_edge": edge}))
         }
-        other => return Err(format!("unknown mode {other}; preview, analyze, compare, trials or screenshot")),
+        other => return Err(format!("unknown mode {other}; preview, analyze, compare, trials, mask, people, depth or screenshot")),
     };
     operate(hub, driver, cx, call.0, unset(call.1)).await
 }
@@ -208,6 +232,7 @@ fn route(mut p: Edit) -> Result<(&'static str, Value), String> {
     let allowed: &[&str] = match p.action.as_deref() {
         Some("command") => &["name", "params"],
         Some("go_to") => &["step"],
+        Some("mask") => &["id", "delete", "source", "name", "visible", "invert", "values", "edge", "components", "trial"],
         Some("snapshot.save" | "snapshot.restore" | "snapshot.delete") => &["name"],
         _ => &[],
     };
@@ -238,6 +263,9 @@ fn route(mut p: Edit) -> Result<(&'static str, Value), String> {
     if p.fit.is_some() && p.label.is_some() {
         return Err("fit names its own step from its goal".into());
     }
+    if p.action.as_deref() == Some("mask") && (p.photo.as_ref().is_some_and(Value::is_array) || p.watch.is_some()) {
+        return Err("edit mask changes one photo's mask and answers with its coverage; give photo one id, without watch".into());
+    }
     let (photo, if_state, watch, preview) = (p.photo, p.if_state, p.watch, p.preview);
     let frame = |own: Value| laid(json!({"photo": photo, "if_state": if_state, "watch": watch, "preview": preview, "label": p.label}), unset(own), "the request");
     if let Some(paste) = p.paste {
@@ -251,9 +279,10 @@ fn route(mut p: Edit) -> Result<(&'static str, Value), String> {
         let named = |op: &'static str, action: &str| Ok::<_, String>((op, frame(json!({"action": action, "step": extra["step"], "name": extra["name"]}))?));
         return match action.as_str() {
             "command" => Ok(("command", frame(json!({"name": extra["name"], "params": extra["params"]}))?)),
+            "mask" => Ok(("mask", frame(json!({"patch": extra}))?)),
             "undo" | "redo" | "go_to" => named("history", &action),
             "snapshot.save" | "snapshot.restore" | "snapshot.delete" => named("snapshots", &action["snapshot.".len()..]),
-            other => Err(format!("unknown action {other}; command, undo, redo, go_to, snapshot.save, snapshot.restore or snapshot.delete")),
+            other => Err(format!("unknown action {other}; command, mask, undo, redo, go_to, snapshot.save, snapshot.restore or snapshot.delete")),
         };
     }
     match (p.values, p.film, p.curve) {

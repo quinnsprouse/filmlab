@@ -217,7 +217,8 @@ pub async fn paste(hub: &Rc<Hub>, driver: &Driver, cx: &mut AsyncApp, value: Val
         return Err(format!("to names no photo other than the source, {source}"));
     }
     let engine_groups: Vec<&String> = groups.iter().filter(|g| *g != "film").collect();
-    let partial: Value = serde_json::from_str(&core::extract_profile(&state.settings.to_string(), &serde_json::to_string(&engine_groups).map_err(|e| e.to_string())?)?).map_err(|e| e.to_string())?;
+    let mut partial: Value = serde_json::from_str(&core::extract_profile(&state.settings.to_string(), &serde_json::to_string(&engine_groups).map_err(|e| e.to_string())?)?).map_err(|e| e.to_string())?;
+    crate::ui::batch::sanitize_masks_for_transfer(&mut partial);
     let transfer = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
