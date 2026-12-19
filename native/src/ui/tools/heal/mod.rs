@@ -4,9 +4,13 @@ mod overlay;
 mod panel;
 mod spots;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::*;
 
-use self::geometry::Grip;
+use self::draw::Strokes;
+use self::geometry::{Grip, SpotShape};
 use self::overlay::Gesture;
 use self::spots::{Mode, Spot, V};
 use crate::ui::app::FilmlabApp;
@@ -21,8 +25,19 @@ struct Brush {
     opacity: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealTab {
+    #[default]
+    Spot,
+    RedEye,
+}
+
 pub struct State {
+    tab: HealTab,
     brush: Brush,
+    eye_pet: bool,
+    eye_selected: Option<usize>,
+    eye_drag: Option<(V, V)>,
     message: Option<String>,
     selection: Option<(String, usize)>,
     hover: Option<V>,
@@ -31,12 +46,33 @@ pub struct State {
     grips: Vec<Grip>,
     focus: Option<FocusHandle>,
     adds: u32,
+    seen: RefCell<Option<Seen>>,
+    shapes: Option<Shapes>,
+}
+
+/// The open photo's spots as of a develop revision.
+struct Seen {
+    revision: u64,
+    spots: Rc<[Spot]>,
+}
+
+/// The spots as drawn on a frame of `frame` pixels at `scale`, as of a develop revision.
+struct Shapes {
+    revision: u64,
+    frame: (u32, u32),
+    scale: f64,
+    shapes: Rc<[SpotShape]>,
+    strokes: Strokes,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
+            tab: HealTab::Spot,
             brush: Brush { mode: Mode::Heal, size: 0.02, feather: 50.0, opacity: 100.0 },
+            eye_pet: false,
+            eye_selected: None,
+            eye_drag: None,
             message: None,
             selection: None,
             hover: None,
@@ -45,6 +81,8 @@ impl Default for State {
             grips: Vec::new(),
             focus: None,
             adds: 0,
+            seen: RefCell::default(),
+            shapes: None,
         }
     }
 }
@@ -67,7 +105,12 @@ impl State {
     }
 }
 
-fn current(app: &FilmlabApp, cx: &App) -> (Option<String>, Vec<Spot>) {
+fn current(app: &FilmlabApp, cx: &App) -> (Option<String>, Rc<[Spot]>) {
     let d = app.develop.read(cx);
-    (d.photo_id.clone(), spots::spots_of(d.settings.as_ref()))
+    let mut seen = app.tools.heal.seen.borrow_mut();
+    let spots = match seen.as_ref().filter(|s| s.revision == d.revision) {
+        Some(s) => s.spots.clone(),
+        None => seen.insert(Seen { revision: d.revision, spots: spots::spots_of(d.settings.as_ref()).into() }).spots.clone(),
+    };
+    (d.photo_id.clone(), spots)
 }

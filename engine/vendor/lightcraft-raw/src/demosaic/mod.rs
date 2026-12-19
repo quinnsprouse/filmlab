@@ -10,7 +10,7 @@
 //!
 //! Every method reproduces a constant-colour mosaic exactly.
 
-mod ahd;
+pub(crate) mod ahd;
 mod bilinear;
 mod ppg;
 mod xtrans;
@@ -58,6 +58,33 @@ pub(crate) fn reflect(i: isize, n: usize) -> usize {
 pub(crate) fn clamp_between(v: f32, a: f32, b: f32) -> f32 {
     let (lo, hi) = (a.min(b), a.max(b));
     if lo <= hi { v.clamp(lo, hi) } else { v }
+}
+
+pub(crate) trait Samples: Sync {
+    fn width(&self) -> usize;
+    fn height(&self) -> usize;
+    fn cfa(&self) -> &Cfa;
+    fn row_into(&self, x: usize, y: usize, out: &mut [f32]);
+    fn sample(&self, x: usize, y: usize) -> f32;
+}
+
+impl Samples for Mosaic<'_> {
+    fn width(&self) -> usize {
+        self.w
+    }
+    fn height(&self) -> usize {
+        self.h
+    }
+    fn cfa(&self) -> &Cfa {
+        self.cfa
+    }
+    fn row_into(&self, x: usize, y: usize, out: &mut [f32]) {
+        let start = y * self.w + x;
+        out.copy_from_slice(&self.data[start..start + out.len()]);
+    }
+    fn sample(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.w + x]
+    }
 }
 
 impl Mosaic<'_> {

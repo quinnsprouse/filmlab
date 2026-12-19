@@ -59,6 +59,8 @@ describe("pre-tool guard", () => {
       [write("native/src/README.md"), "deny"],
       [patch("*** Add File: docs/prd/export.md"), "deny"],
       [write(".scratch/plan.md"), "allow"],
+      [write("native/src/mcp/skill/SKILL.md"), "allow"],
+      [write("native/src/mcp/skill/references/masks.md"), "allow"],
       [write("CLAUDE.md"), "allow"],
       [edit("README.md"), "allow"],
       [edit("AGENTS.md"), "allow"],

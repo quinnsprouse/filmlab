@@ -179,12 +179,25 @@ pub fn encode_jpeg(img: &EncodeImage, quality: u8, subsampling: ChromaSubsamplin
 /// Encode PNG (8- or 16-bit; float input is rejected — quantize first).
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
-    let n = img.width as usize * img.height as usize * img.channels as usize;
-    let (bytes, depth): (Vec<u8>, png::BitDepth) = match img.samples {
-        Samples::U8(s) => (s[..n].to_vec(), png::BitDepth::Eight),
-        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect(), png::BitDepth::Sixteen),
+    let channels = img.channels as usize;
+    let width = img.width as usize;
+    let height = img.height as usize;
+    let row_samples = width * channels;
+    let (depth, sample_bytes) = match img.samples {
+        Samples::U8(_) => (png::BitDepth::Eight, 1),
+        Samples::U16(_) => (png::BitDepth::Sixteen, 2),
         Samples::F32(_) => return Err(Error::Encode("PNG needs 8- or 16-bit samples".into())),
     };
+    let fill_row = |y: usize, out: &mut [u8]| match img.samples {
+        Samples::U8(s) => out.copy_from_slice(&s[y * row_samples..(y + 1) * row_samples]),
+        Samples::U16(s) => {
+            for (dst, v) in out.chunks_exact_mut(2).zip(&s[y * row_samples..(y + 1) * row_samples]) {
+                dst.copy_from_slice(&v.to_be_bytes());
+            }
+        }
+        Samples::F32(_) => {}
+    };
+    let idat = crate::png_par::zlib_image_data(height, row_samples * sample_bytes, channels * sample_bytes, fill_row).map_err(|e| Error::Encode(e.to_string()))?;
     let mut info = png::Info::with_size(img.width, img.height);
     info.color_type = match img.channels {
         1 => png::ColorType::Grayscale,
@@ -194,21 +207,35 @@ pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     };
     info.bit_depth = depth;
     info.icc_profile = meta.icc.map(|b| b.to_vec().into());
-    info.exif_metadata = meta.exif.map(|b| b.to_vec().into());
-    info.pixel_dims = meta.ppi.filter(|p| *p > 0).map(|p| {
+    write_png(info, meta, &[], &idat)
+}
+
+fn png_pixel_dims(meta: &EncodeMeta) -> Option<png::PixelDimensions> {
+    meta.ppi.filter(|p| *p > 0).map(|p| {
         let ppm = (p as f64 / 0.0254).round() as u32;
         png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }
-    });
-    let mut out = Vec::new();
+    })
+}
+
+const PNG_MAX_CHUNK: usize = (u32::MAX >> 1) as usize;
+
+fn write_png(mut info: png::Info<'_>, meta: &EncodeMeta, extra_chunks: &[([u8; 4], Vec<u8>)], idat: &[u8]) -> Result<Vec<u8>> {
+    info.exif_metadata = meta.exif.map(|b| b.to_vec().into());
+    info.pixel_dims = png_pixel_dims(meta);
+    let mut out = Vec::with_capacity(idat.len() + 4096);
     let e = |e: png::EncodingError| Error::Encode(e.to_string());
     {
         let mut enc = png::Encoder::with_info(&mut out, info).map_err(e)?;
-        enc.set_compression(png::Compression::Fast);
         if let Some(xmp) = meta.xmp {
             enc.add_itxt_chunk("XML:com.adobe.xmp".into(), xmp.into()).map_err(e)?;
         }
         let mut w = enc.write_header().map_err(e)?;
-        w.write_image_data(&bytes).map_err(e)?;
+        for (kind, data) in extra_chunks {
+            w.write_chunk(png::chunk::ChunkType(*kind), data).map_err(e)?;
+        }
+        for chunk in idat.chunks(PNG_MAX_CHUNK) {
+            w.write_chunk(png::chunk::IDAT, chunk).map_err(e)?;
+        }
         w.finish().map_err(e)?;
     }
     Ok(out)
@@ -226,10 +253,146 @@ pub enum TiffCompression {
 
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
 /// ICC and XMP are embedded; EXIF is not (write it through the TIFF writer in `lightcraft-tiff`).
+#[cfg(feature = "parallel")]
+fn encode_tiff_deflate_parallel<CT>(
+    w: u32,
+    h: u32,
+    data: &[CT::Inner],
+    alpha: bool,
+    meta: &EncodeMeta,
+) -> Result<Option<Vec<u8>>>
+where
+    CT: tiff::encoder::colortype::ColorType,
+    CT::Inner: bytemuck::Pod + Sync + Copy,
+{
+    use rayon::prelude::*;
+    use tiff::encoder::compression::{CompressionAlgorithm, Deflate, DeflateLevel};
+    use tiff::encoder::{Rational, TiffEncoder};
+    use tiff::tags::{CompressionMethod, Predictor, ResolutionUnit, SampleFormat, Tag};
+
+    let channels = CT::BITS_PER_SAMPLE.len();
+    let sample_bytes = std::mem::size_of::<CT::Inner>();
+    let row_samples = w as usize * channels;
+    let row_bytes = row_samples * sample_bytes;
+    let rows_per_strip = 1_000_000usize.div_ceil(row_bytes.max(1)).max(1).min(h as usize);
+    let strip_count = (h as usize).div_ceil(rows_per_strip);
+    if strip_count <= 1 {
+        return Ok(None);
+    }
+    let is_float = CT::SAMPLE_FORMAT.first().is_some_and(|f| matches!(f, SampleFormat::IEEEFP));
+    let predictor = if is_float { Predictor::None } else { Predictor::Horizontal };
+
+    let compressed: std::io::Result<Vec<Vec<u8>>> = (0..strip_count)
+        .into_par_iter()
+        .map(|s| {
+            let y0 = s * rows_per_strip;
+            let y1 = ((s + 1) * rows_per_strip).min(h as usize);
+            let strip = &data[y0 * row_samples..y1 * row_samples];
+            let mut pred_buf = Vec::new();
+            let raw_bytes: &[u8] = if matches!(predictor, Predictor::Horizontal) {
+                pred_buf.reserve(strip.len());
+                for row in strip.chunks_exact(row_samples) {
+                    CT::horizontal_predict(row, &mut pred_buf);
+                }
+                bytemuck::cast_slice(&pred_buf)
+            } else {
+                bytemuck::cast_slice(strip)
+            };
+            let mut out = Vec::with_capacity(raw_bytes.len() / 2);
+            let mut algo = Deflate::with_level(DeflateLevel::Fast);
+            algo.write_to(&mut out, raw_bytes)?;
+            Ok(out)
+        })
+        .collect();
+    let strips = compressed.map_err(|e| Error::Encode(e.to_string()))?;
+
+    let e = |e: tiff::TiffError| Error::Encode(e.to_string());
+    let est_size: usize = strips.iter().map(Vec::len).sum::<usize>() + 4096;
+    if est_size > u32::MAX as usize - 65536 {
+        return Ok(None);
+    }
+    let mut cur = std::io::Cursor::new(Vec::with_capacity(est_size));
+    {
+        let mut enc = TiffEncoder::new(&mut cur).map_err(e)?;
+        let mut dir = enc.image_directory().map_err(e)?;
+        dir.write_tag(Tag::ImageWidth, w).map_err(e)?;
+        dir.write_tag(Tag::ImageLength, h).map_err(e)?;
+        dir.write_tag(Tag::BitsPerSample, CT::BITS_PER_SAMPLE).map_err(e)?;
+        dir.write_tag(Tag::Compression, CompressionMethod::Deflate.to_u16()).map_err(e)?;
+        dir.write_tag(Tag::PhotometricInterpretation, CT::TIFF_VALUE.to_u16()).map_err(e)?;
+        dir.write_tag(Tag::SamplesPerPixel, channels as u16).map_err(e)?;
+        dir.write_tag(Tag::RowsPerStrip, rows_per_strip as u32).map_err(e)?;
+        dir.write_tag(Tag::Predictor, predictor.to_u16()).map_err(e)?;
+        let formats: Vec<u16> = CT::SAMPLE_FORMAT.iter().map(|f| f.to_u16()).collect();
+        dir.write_tag(Tag::SampleFormat, formats.as_slice()).map_err(e)?;
+        if let Some(ppi) = meta.ppi.filter(|p| *p > 0) {
+            dir.write_tag(Tag::XResolution, Rational { n: ppi as u32, d: 1 }).map_err(e)?;
+            dir.write_tag(Tag::YResolution, Rational { n: ppi as u32, d: 1 }).map_err(e)?;
+            dir.write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch.to_u16()).map_err(e)?;
+        } else {
+            dir.write_tag(Tag::XResolution, Rational { n: 1, d: 1 }).map_err(e)?;
+            dir.write_tag(Tag::YResolution, Rational { n: 1, d: 1 }).map_err(e)?;
+            dir.write_tag(Tag::ResolutionUnit, ResolutionUnit::None.to_u16()).map_err(e)?;
+        }
+        if let Some(icc) = meta.icc {
+            dir.write_tag(Tag::IccProfile, icc).map_err(e)?;
+        }
+        if let Some(xmp) = meta.xmp {
+            dir.write_tag(Tag::from_u16_exhaustive(700), xmp.as_bytes()).map_err(e)?;
+        }
+        if alpha {
+            dir.write_tag(Tag::ExtraSamples, &[2u16][..]).map_err(e)?;
+        }
+        let mut offsets = Vec::with_capacity(strips.len());
+        let mut counts = Vec::with_capacity(strips.len());
+        for strip in &strips {
+            let off = dir.write_data(strip.as_slice()).map_err(e)?;
+            offsets.push(u32::try_from(off).map_err(|_| Error::Encode("TIFF exceeds 4 GiB".into()))?);
+            counts.push(u32::try_from(strip.len()).map_err(|_| Error::Encode("TIFF strip too large".into()))?);
+        }
+        dir.write_tag(Tag::StripOffsets, offsets.as_slice()).map_err(e)?;
+        dir.write_tag(Tag::StripByteCounts, counts.as_slice()).map_err(e)?;
+        dir.finish().map_err(e)?;
+    }
+    Ok(Some(cur.into_inner()))
+}
+
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
     use tiff::tags::Predictor;
     img.validate()?;
+    let (w, h) = (img.width, img.height);
+    let n = w as usize * h as usize;
+    let ch = img.channels as usize;
+    fn expand_ga<T: Copy>(s: &[T], n: usize) -> Vec<T> {
+        s.as_chunks::<2>().0.iter().take(n).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect()
+    }
+    #[cfg(feature = "parallel")]
+    if matches!(compression, TiffCompression::Deflate) {
+        let par_out = match img.samples {
+            Samples::U8(s) => match ch {
+                1 => encode_tiff_deflate_parallel::<colortype::Gray8>(w, h, &s[..n], false, meta)?,
+                2 => encode_tiff_deflate_parallel::<colortype::RGBA8>(w, h, &expand_ga(s, n), true, meta)?,
+                3 => encode_tiff_deflate_parallel::<colortype::RGB8>(w, h, &s[..n * 3], false, meta)?,
+                _ => encode_tiff_deflate_parallel::<colortype::RGBA8>(w, h, &s[..n * 4], true, meta)?,
+            },
+            Samples::U16(s) => match ch {
+                1 => encode_tiff_deflate_parallel::<colortype::Gray16>(w, h, &s[..n], false, meta)?,
+                2 => encode_tiff_deflate_parallel::<colortype::RGBA16>(w, h, &expand_ga(s, n), true, meta)?,
+                3 => encode_tiff_deflate_parallel::<colortype::RGB16>(w, h, &s[..n * 3], false, meta)?,
+                _ => encode_tiff_deflate_parallel::<colortype::RGBA16>(w, h, &s[..n * 4], true, meta)?,
+            },
+            Samples::F32(s) => match ch {
+                1 => encode_tiff_deflate_parallel::<colortype::Gray32Float>(w, h, &s[..n], false, meta)?,
+                2 => encode_tiff_deflate_parallel::<colortype::RGBA32Float>(w, h, &expand_ga(s, n), true, meta)?,
+                3 => encode_tiff_deflate_parallel::<colortype::RGB32Float>(w, h, &s[..n * 3], false, meta)?,
+                _ => encode_tiff_deflate_parallel::<colortype::RGBA32Float>(w, h, &s[..n * 4], true, meta)?,
+            },
+        };
+        if let Some(bytes) = par_out {
+            return Ok(bytes);
+        }
+    }
     let e = |e: tiff::TiffError| Error::Encode(e.to_string());
     let mut cur = std::io::Cursor::new(Vec::new());
     let comp = match compression {
@@ -242,10 +405,6 @@ pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &Encod
     let predictor =
         if !float && matches!(compression, TiffCompression::Lzw | TiffCompression::Deflate) { Predictor::Horizontal } else { Predictor::None };
     let mut enc = TiffEncoder::new(&mut cur).map_err(e)?.with_compression(comp).with_predictor(predictor);
-    let (w, h) = (img.width, img.height);
-    let n = w as usize * h as usize;
-    // Gray + alpha is stored as RGBA (the encoder has no GrayA colour type).
-    let ch = img.channels as usize;
 
     macro_rules! write {
         ($ct:ty, $data:expr, $alpha:expr) => {{
@@ -264,9 +423,6 @@ pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &Encod
             }
             im.write_data($data).map_err(e)?;
         }};
-    }
-    fn expand_ga<T: Copy>(s: &[T], n: usize) -> Vec<T> {
-        s.as_chunks::<2>().0.iter().take(n).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect()
     }
     match img.samples {
         Samples::U8(s) => match ch {
@@ -575,29 +731,11 @@ pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta) ->
     let mut info = png::Info::with_size(width, height);
     info.color_type = png::ColorType::Rgb;
     info.bit_depth = png::BitDepth::Sixteen;
-    info.exif_metadata = meta.exif.map(|b| b.to_vec().into());
-    info.pixel_dims = meta.ppi.filter(|p| *p > 0).map(|p| {
-        let ppm = (p as f64 / 0.0254).round() as u32;
-        png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }
-    });
-    let mut out = Vec::new();
-    let e = |e: png::EncodingError| Error::Encode(e.to_string());
-    {
-        let mut enc = png::Encoder::with_info(&mut out, info).map_err(e)?;
-        enc.set_compression(png::Compression::Fast);
-        if let Some(xmp) = meta.xmp {
-            enc.add_itxt_chunk("XML:com.adobe.xmp".into(), xmp.into()).map_err(e)?;
-        }
-        let mut wr = enc.write_header().map_err(e)?;
-        // BT.2020 primaries (9), PQ (16), RGB (0), full range (1)
-        wr.write_chunk(png::chunk::ChunkType(*b"cICP"), &[9, 16, 0, 1]).map_err(e)?;
-        // MaxCLL and MaxFALL in units of 0.0001 cd/m²
-        let clli = [(cll.0 * 10_000).to_be_bytes(), (cll.1 * 10_000).to_be_bytes()].concat();
-        wr.write_chunk(png::chunk::ChunkType(*b"cLLI"), &clli).map_err(e)?;
-        wr.write_image_data(&bytes).map_err(e)?;
-        wr.finish().map_err(e)?;
-    }
-    Ok(out)
+    let row_len = w * 6;
+    let idat = crate::png_par::zlib_image_data(h, row_len, 6, |y, out| out.copy_from_slice(&bytes[y * row_len..(y + 1) * row_len]))
+        .map_err(|e| Error::Encode(e.to_string()))?;
+    let clli = [(cll.0 * 10_000).to_be_bytes(), (cll.1 * 10_000).to_be_bytes()].concat();
+    write_png(info, meta, &[(*b"cICP", vec![9, 16, 0, 1]), (*b"cLLI", clli)], &idat)
 }
 
 /// 16-bit RGB(A) → 10-bit BT.601 full-range YCbCr planes (the matrix `ravif` uses for 8-bit input).
@@ -660,5 +798,60 @@ mod hlg_tests {
         let m = EncodeMeta::default();
         assert!(encode_avif_hdr(4, 4, &[0.5; 10], 80, 10, &m, HdrTransfer::Hlg).is_err());
         assert!(encode_avif_hdr(0, 4, &[], 80, 10, &m, HdrTransfer::Hlg).is_err());
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> (png::OutputInfo, Vec<u8>, bool, bool) {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        let header = reader.info();
+        (info, buf, header.icc_profile.is_some(), header.pixel_dims.is_some())
+    }
+
+    fn samples(len: usize) -> Vec<u16> {
+        let mut s = 7u32;
+        (0..len)
+            .map(|i| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if i % 5 < 3 { (i * 37) as u16 } else { (s >> 16) as u16 }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn eight_and_sixteen_bit_round_trip_across_bands() {
+        let icc = [1u8, 2, 3];
+        let meta = EncodeMeta { icc: Some(&icc), ppi: Some(300), xmp: Some("<x/>"), ..EncodeMeta::default() };
+        for (w, h, channels) in [(1u32, 1u32, 3u8), (17, 9, 1), (301, 1_207, 4), (1_999, 263, 3), (5, 3, 2)] {
+            let n = (w * h) as usize * channels as usize;
+            let wide = samples(n);
+            let narrow: Vec<u8> = wide.iter().map(|v| (v >> 8) as u8).collect();
+            let png8 = encode_png(&EncodeImage::new(w, h, channels, Samples::U8(&narrow)), &meta).unwrap();
+            let (info, pixels, has_icc, has_dims) = decode(&png8);
+            assert_eq!((info.width, info.height, info.bit_depth), (w, h, png::BitDepth::Eight));
+            assert!(has_icc && has_dims);
+            assert_eq!(pixels, narrow, "{w}x{h}x{channels} 8-bit");
+            let png16 = encode_png(&EncodeImage::new(w, h, channels, Samples::U16(&wide)), &meta).unwrap();
+            let (info, pixels, _, _) = decode(&png16);
+            assert_eq!(info.bit_depth, png::BitDepth::Sixteen);
+            let expected: Vec<u8> = wide.iter().flat_map(|v| v.to_be_bytes()).collect();
+            assert_eq!(pixels, expected, "{w}x{h}x{channels} 16-bit");
+        }
+    }
+
+    #[test]
+    fn pq_png_keeps_its_colour_chunks() {
+        let (w, h) = (97u32, 1_301u32);
+        let rgb: Vec<f32> = samples((w * h * 3) as usize).iter().map(|v| *v as f32 / 16_384.0).collect();
+        let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta::default()).unwrap();
+        let (info, pixels, _, _) = decode(&bytes);
+        assert_eq!((info.width, info.height, pixels.len()), (w, h, (w * h * 6) as usize));
+        assert!(bytes.windows(4).any(|c| c == b"cICP") && bytes.windows(4).any(|c| c == b"cLLI"));
     }
 }

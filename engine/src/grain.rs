@@ -1,10 +1,11 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
-use crate::film::{fast_exp2, fast_log2};
+use crate::film::{exp2_table, fast_exp2, fast_log2, log2_table};
 use crate::grain_tables::{DOMAIN, SPECTRUM, SPECTRUM_SIZES};
-use crate::texture::{Region, Size};
+use crate::texture::{Region, Size, luma};
 
 // why: measured from Resolve renders of FilmVision's grain (scratchpad flc/grain): noise strength per unit of
 // grainAmount, the field's mean offset, its sub-Gaussian marginal, and the softness and defocus blur scales
@@ -12,8 +13,8 @@ pub(crate) const AMPLITUDE: f32 = 0.3405;
 pub(crate) const OFFSET: f32 = 0.107;
 pub(crate) const FLATTEN: f32 = 0.003_703_8;
 pub(crate) const FLATTEN_NORM: f32 = 0.988_68;
-const SOFT_PER_HEIGHT: f32 = 0.00463;
-const DEFOCUS_PER_HEIGHT: f32 = 0.00297;
+const SOFT_PER_SHORT_EDGE: f32 = 0.00463;
+const DEFOCUS_PER_SHORT_EDGE: f32 = 0.00297;
 pub(crate) const DOMAIN_STEPS: f32 = 5000.0;
 pub(crate) const DOMAIN_TOP: f32 = 1.25;
 pub(crate) const MINUS_TWO_LN2: f32 = -1.386_294_4;
@@ -22,6 +23,25 @@ const SPECTRUM_STEP: f64 = 5.0;
 const ENERGY_LEFT: f64 = 1e-4;
 const MAX_RADIUS: usize = 64;
 const RANK: usize = 3;
+const KERNELS_KEPT: usize = 8;
+// why: fitted to the luma spectra of 35 mm Portra 400, Gold 200 and CineStill 800T scans with each scan's pixel
+// aperture allowed for (.scratch/film-study/grain/fit.py): a dye cloud and a clump as (peak power, sigma in cycles per
+// frame short edge) at size 1, a 36x24 mm frame. The layers' own grain is coarser, and stills amounts are the grain's
+// strength sampled at 4000 px on the short edge
+const CLOUDS: [(f64, f64); 2] = [(1.0, 1083.27), (0.4401, 123.99)];
+const LAYER_STRETCH: f64 = 2.5;
+const REFERENCE: f64 = 4000.0;
+const ALIASES: i32 = 24;
+const FADE_FROM: f32 = 0.42;
+const FADE_RATE: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Structure {
+    #[default]
+    Cine,
+    Stills,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GrainParams {
@@ -29,6 +49,9 @@ pub struct GrainParams {
     pub size: f32,
     pub softness: f32,
     pub defocus: f32,
+    pub structure: Structure,
+    pub color: f32,
+    pub highlights: f32,
     pub seed: u32,
 }
 
@@ -39,6 +62,17 @@ impl GrainParams {
 
     pub(crate) fn grains(&self) -> bool {
         self.amount > 0.0
+    }
+
+    pub(crate) fn grains_in_finish(&self) -> bool {
+        self.structure == Structure::Stills && self.grains()
+    }
+
+    pub(crate) fn textured_part(self) -> GrainParams {
+        match self.structure {
+            Structure::Cine => GrainParams { color: 0.0, highlights: 1.0, ..self },
+            Structure::Stills => GrainParams { amount: 0.0, size: 0.0, softness: 0.0, color: 0.0, highlights: 1.0, ..self },
+        }
     }
 }
 
@@ -73,12 +107,12 @@ fn gaussian(sigma: f64, radius: usize) -> Vec<f32> {
 }
 
 pub(crate) fn defocus_weights(frame: Size, p: &GrainParams) -> Vec<f32> {
-    let sigma = f64::from(DEFOCUS_PER_HEIGHT * frame.h as f32 * (1.0 - p.defocus).max(0.0));
+    let sigma = f64::from(DEFOCUS_PER_SHORT_EDGE * frame.short_edge() as f32 * (1.0 - p.defocus).max(0.0));
     if sigma < 0.05 { Vec::new() } else { gaussian(sigma, (6.0 * sigma + 0.5) as usize) }
 }
 
 pub(crate) fn soft_weights(frame: Size, p: &GrainParams) -> Vec<f32> {
-    let sigma = f64::from(SOFT_PER_HEIGHT * frame.h as f32 * p.softness.max(0.0).powf(1.5));
+    let sigma = f64::from(SOFT_PER_SHORT_EDGE * frame.short_edge() as f32 * p.softness.max(0.0).powf(1.5));
     if sigma <= 0.12 { Vec::new() } else { gaussian(sigma, (4.5 * sigma).ceil() as usize + 1) }
 }
 
@@ -98,47 +132,75 @@ pub(crate) fn pcg(v: u32) -> u32 {
     (word >> 22) ^ word
 }
 
-fn uniform(ix: i32, iy: i32, seed: u32) -> f32 {
-    let h = pcg((ix as u32).wrapping_add(pcg((iy as u32).wrapping_add(pcg(seed)))));
-    ((h >> 9) as f32 + 0.5) * (1.0 / 8_388_608.0)
-}
-
-pub(crate) struct Tables<'a> {
-    pub(crate) log2: &'a [f32],
-    pub(crate) exp2: &'a [f32],
-    pub(crate) cos: &'a [f32],
-}
-
-impl Tables<'_> {
-    // why: Box–Muller through the shared log2/exp2/cos tables, so the GPU draws the same noise bit for bit
-    fn white(&self, ix: i32, iy: i32, seed: u32) -> f32 {
-        let u1 = uniform(ix, iy, seed.wrapping_mul(2).wrapping_add(1));
-        let u2 = uniform(ix, iy, seed.wrapping_mul(2).wrapping_add(2));
-        let radius = fast_exp2(fast_log2(MINUS_TWO_LN2 * fast_log2(u1, self.log2), self.log2) * 0.5, self.exp2);
-        let t = u2 * COS_STEPS as f32;
-        let i = (t as usize).min(COS_STEPS - 1);
-        radius * (self.cos[i] + (self.cos[i + 1] - self.cos[i]) * (t - i as f32))
-    }
+fn fill_noise(noise: &mut [f32], width: usize, [ox, oy]: [i32; 2], seed: u32) {
+    let (log2, exp2, cos) = (log2_table(), exp2_table(), cos_table());
+    let seeds = [1, 2].map(|k| pcg(seed.wrapping_mul(2).wrapping_add(k)));
+    noise.par_chunks_mut(width).enumerate().for_each(|(j, row)| {
+        let offsets = seeds.map(|s| pcg((oy as u32).wrapping_add(j as u32).wrapping_add(s)));
+        for (i, v) in row.iter_mut().enumerate() {
+            let x = (ox as u32).wrapping_add(i as u32);
+            let [u1, u2] = offsets.map(|offset| ((pcg(x.wrapping_add(offset)) >> 9) as f32 + 0.5) * (1.0 / 8_388_608.0));
+            let radius = fast_exp2(fast_log2(MINUS_TWO_LN2 * fast_log2(u1, log2), log2) * 0.5, exp2);
+            let t = u2 * COS_STEPS as f32;
+            let k = (t as usize).min(COS_STEPS - 1);
+            *v = radius * (cos[k] + (cos[k + 1] - cos[k]) * (t - k as f32));
+        }
+    });
 }
 
 pub(crate) fn flatten(z: f32) -> f32 {
     (z - FLATTEN * (z * z * z)) / FLATTEN_NORM
 }
 
-pub(crate) fn grained(c: [f32; 3], z: f32, scale: f32) -> [f32; 3] {
-    let gain = 1.0 + scale * (z - OFFSET);
-    c.map(|v| inverse(forward(v) * gain).clamp(0.0, 1.0))
+#[derive(Clone, Copy)]
+pub(crate) struct Mix {
+    scale: f32,
+    offset: f32,
+    highlights: f32,
+    shared: f32,
+    layer: f32,
+}
+
+impl Mix {
+    fn new(p: &GrainParams, shared: &Field, layers: Option<&Field>) -> Mix {
+        let (offset, highlights, shared, layer) = match p.structure {
+            Structure::Cine => (OFFSET, 1.0, 1.0, 0.0),
+            Structure::Stills => {
+                let color = p.color.clamp(0.0, 1.0);
+                let shared = shared.kernel.sampling;
+                let layer = layers.map_or(0.0, |l| l.kernel.sampling);
+                (0.0, p.highlights, shared * (1.0 - color * color).sqrt(), layer * color)
+            }
+        };
+        Mix { scale: p.scale(), offset, highlights, shared, layer }
+    }
+
+    pub(crate) fn grained(&self, c: [f32; 3], z: [f32; 3]) -> [f32; 3] {
+        let fade = 1.0 + (self.highlights - 1.0) * ((luma(c) - FADE_FROM) * FADE_RATE).clamp(0.0, 1.0);
+        let a = self.scale * fade;
+        [0, 1, 2].map(|k| inverse(forward(c[k]) * (1.0 + a * (z[k] - self.offset))).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn symmetric_display(&self, c: [f32; 3], z: [f32; 3], display: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
+        let (plain, up, down) = (display(c), display(self.grained(c, z)), display(self.grained(c, z.map(|v| -v))));
+        [0, 1, 2].map(|k| plain[k] + (up[k] - down[k]) * 0.5)
+    }
+
+    pub(crate) fn words(&self) -> [f32; 6] {
+        [self.offset, self.highlights, self.shared, self.layer, FADE_FROM, FADE_RATE]
+    }
 }
 
 pub struct Kernel {
+    pub(crate) sampling: f32,
     pub(crate) radius: usize,
     pub(crate) a: [Vec<f32>; RANK],
     pub(crate) b: [Vec<f32>; RANK],
 }
 
 impl Kernel {
-    pub(crate) fn words(&self) -> Vec<f32> {
-        (0..RANK).flat_map(|k| self.a[k].iter().chain(&self.b[k]).copied()).collect()
+    pub(crate) fn words(&self) -> impl Iterator<Item = f32> + '_ {
+        self.a.iter().zip(&self.b).flat_map(|(a, b)| a.iter().chain(b).copied())
     }
 }
 
@@ -202,16 +264,19 @@ fn eigen(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
     ((0..n).map(|i| a[i * n + i]).collect(), v)
 }
 
-// why: the grain's spectrum is FilmVision's, folded for point sampling at this height; the 2-D kernel is its
-// inverse transform, split into three separable pairs (singular values 1 : 0.12 : 0.01)
-fn build(height: usize, size: f32) -> Kernel {
-    let h = height as f64;
-    let n = if height >= 1400 { 512 } else { 256 };
+fn grid(length: f64) -> usize {
+    if length >= 1400.0 { 512 } else { 256 }
+}
+
+// why: the cine grain's spectrum is FilmVision's, folded for point sampling at this short edge (singular values of its
+// kernel 1 : 0.12 : 0.01)
+fn cine_spectrum(h: f64, size: f32) -> Vec<f64> {
+    let n = grid(h);
     let half = n / 2;
     let row = spectrum_row(f64::from(size));
     let top = (row.len() - 1) as f64 * SPECTRUM_STEP;
     let fold = ((top / h + 0.5) as isize).min(6);
-    let quarter: Vec<f64> = (0..=half)
+    (0..=half)
         .into_par_iter()
         .flat_map_iter(|b| (0..=half).map(move |a| (a, b)))
         .map(|(a, b)| {
@@ -224,35 +289,84 @@ fn build(height: usize, size: f32) -> Kernel {
             }
             s
         })
-        .collect();
+        .collect()
+}
+
+fn sinc2(f: f64) -> f64 {
+    if f == 0.0 {
+        return 1.0;
+    }
+    let x = std::f64::consts::PI * f;
+    (x.sin() / x).powi(2)
+}
+
+fn cloud_axes(n: usize, length: f64, size: f32, stretch: f64) -> Vec<(f64, Vec<f64>)> {
+    CLOUDS
+        .iter()
+        .map(|&(power, sigma)| {
+            let width = sigma / (f64::from(size) * stretch);
+            let axis = (0..=n / 2)
+                .map(|u| {
+                    (-ALIASES..=ALIASES)
+                        .map(|m| {
+                            let f = u as f64 / n as f64 + f64::from(m);
+                            (-0.5 * (f * length / width).powi(2)).exp() * sinc2(f)
+                        })
+                        .sum()
+                })
+                .collect();
+            (power, axis)
+        })
+        .collect()
+}
+
+fn stills_spectrum(length: f64, size: f32, stretch: f64) -> Vec<f64> {
+    let n = grid(length);
+    let axes = cloud_axes(n, length, size, stretch);
+    (0..=n / 2)
+        .flat_map(|b| (0..=n / 2).map(move |a| (a, b)))
+        .map(|(a, b)| axes.iter().map(|(power, axis)| power * axis[a] * axis[b]).sum())
+        .collect()
+}
+
+fn variance(length: f64, size: f32, stretch: f64) -> f64 {
+    let n = 256;
+    let mean = |axis: &[f64]| (axis[0] + axis[n / 2] + 2.0 * axis[1..n / 2].iter().sum::<f64>()) / n as f64;
+    length * length * cloud_axes(n, length, size, stretch).iter().map(|(power, axis)| power * mean(axis).powi(2)).sum::<f64>()
+}
+
+fn sampled(length: f64, size: f32, stretch: f64) -> f32 {
+    (variance(length, size, stretch) / variance(REFERENCE, size, stretch)).sqrt() as f32
+}
+
+fn spatial_kernel(n: usize, mut quarter: Vec<f64>) -> (usize, Vec<f64>) {
+    let half = n / 2;
     let fold_index = |u: usize| u.min(n - u);
     let at = |u: usize, v: usize| quarter[fold_index(v) * (half + 1) + fold_index(u)];
     let mean = (0..n).flat_map(|v| (0..n).map(move |u| (u, v))).map(|(u, v)| at(u, v)).sum::<f64>() / (n * n) as f64;
     let cosn: Vec<f64> = (0..n).map(|k| (std::f64::consts::TAU * k as f64 / n as f64).cos()).collect();
-    let columns = MAX_RADIUS + 1;
-    let t: Vec<f64> = (0..n)
-        .into_par_iter()
-        .flat_map_iter(|v| {
-            let k: Vec<f64> = (0..n).map(|u| (at(u, v) / mean).sqrt()).collect();
-            let cosn = &cosn;
-            (0..columns).map(move |x| k.iter().enumerate().map(|(u, kv)| kv * cosn[(u * x) % n]).sum::<f64>())
-        })
-        .collect();
-    let n3 = (n * n * n) as f64;
-    let energy: Vec<f64> = (0..columns).map(|x| (0..n).map(|v| t[v * columns + x].powi(2)).sum::<f64>() / n3).collect();
-    let mut cum = 0.0;
-    let mut radius = MAX_RADIUS + 1;
-    for (x, e) in energy.iter().enumerate() {
-        cum += if x == 0 { *e } else { 2.0 * e };
-        if cum >= 1.0 - ENERGY_LEFT {
-            radius = x + 1;
+    for power in &mut quarter {
+        *power = (*power / mean).sqrt();
+    }
+    let mut columns = Vec::new();
+    let mut energy = 0.0;
+    for x in 0..=MAX_RADIUS {
+        let basis: Vec<_> = (0..n).map(|u| cosn[u * x % n]).collect();
+        let column: Vec<f64> = quarter.chunks_exact(half + 1).map(|row| {
+            let full = row.iter().chain(row[1..half].iter().rev());
+            full.zip(&basis).map(|(a, b)| a * b).sum()
+        }).collect();
+        let power = (0..n).map(|v| column[fold_index(v)].powi(2)).sum::<f64>() / (n * n * n) as f64;
+        columns.push(column);
+        if x >= 2 && energy >= 1.0 - ENERGY_LEFT {
             break;
         }
+        energy += if x == 0 { power } else { 2.0 * power };
     }
-    let radius = radius.clamp(2, MAX_RADIUS);
+    let radius = columns.len() - 1;
     let n2 = (n * n) as f64;
     let side = 2 * radius + 1;
-    let hv = |y: usize, x: usize| (0..n).map(|v| t[v * columns + x] * cosn[(v * y) % n]).sum::<f64>() / n2;
+    let hv = |y: usize, x: usize| (0..n).map(|v| columns[x][fold_index(v)] * cosn[(v * y) % n]).sum::<f64>() / n2;
     let corner: Vec<f64> = (0..=radius).flat_map(|y| (0..=radius).map(move |x| (y, x))).map(|(y, x)| hv(y, x)).collect();
     let ker: Vec<f64> = (0..side * side)
         .map(|i| {
@@ -260,7 +374,13 @@ fn build(height: usize, size: f32) -> Kernel {
             corner[y * (radius + 1) + x]
         })
         .collect();
-    let (values, vectors) = eigen(ker, side);
+    (radius, ker)
+}
+
+fn build(n: usize, spectrum: Vec<f64>, sampling: f32) -> Kernel {
+    let (radius, kernel) = spatial_kernel(n, spectrum);
+    let side = 2 * radius + 1;
+    let (values, vectors) = eigen(kernel, side);
     let mut order: Vec<usize> = (0..side).collect();
     order.sort_by(|&p, &q| values[q].abs().total_cmp(&values[p].abs()));
     let pairs: Vec<(Vec<f64>, Vec<f64>)> = order[..RANK]
@@ -278,26 +398,100 @@ fn build(height: usize, size: f32) -> Kernel {
         .sqrt()
         .sqrt();
     let scaled = |v: &[f64]| v.iter().map(|x| (x / norm) as f32).collect::<Vec<f32>>();
-    Kernel { radius, a: [0, 1, 2].map(|k| scaled(&pairs[k].0)), b: [0, 1, 2].map(|k| scaled(&pairs[k].1)) }
+    Kernel { sampling, radius, a: [0, 1, 2].map(|k| scaled(&pairs[k].0)), b: [0, 1, 2].map(|k| scaled(&pairs[k].1)) }
 }
 
-type Kernels = Mutex<Vec<((usize, u32), Arc<Kernel>)>>;
+#[derive(PartialEq)]
+struct KernelKey {
+    structure: Structure,
+    length: f64,
+    size: f32,
+    layer: bool,
+}
 
-pub(crate) fn kernel(height: usize, size: f32) -> Arc<Kernel> {
-    static CACHE: OnceLock<Kernels> = OnceLock::new();
-    let key = (height, size.to_bits());
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some(found) = cache.lock().ok().and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return found;
+fn kernel(structure: Structure, length: f64, size: f32, layer: bool) -> Arc<Kernel> {
+    static CACHE: Mutex<Vec<(KernelKey, Arc<Kernel>)>> = Mutex::new(Vec::new());
+    let key = KernelKey { structure, length, size, layer };
+    if let Some((_, found)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return found.clone();
     }
-    let built = Arc::new(build(height, size));
-    if let Ok(mut c) = cache.lock() {
-        c.push((key, built.clone()));
-        if c.len() > 4 {
-            c.remove(0);
-        }
+    let stretch = if layer { LAYER_STRETCH } else { 1.0 };
+    let (spectrum, sampling) = match structure {
+        Structure::Cine => (cine_spectrum(length, size), 1.0),
+        Structure::Stills => (stills_spectrum(length, size, stretch), sampled(length, size, stretch)),
+    };
+    let built = Arc::new(build(grid(length), spectrum, sampling));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() == KERNELS_KEPT {
+        cache.remove(0);
     }
+    cache.push((key, built.clone()));
     built
+}
+
+pub(crate) fn stills_field(pixels_per_24mm: f64, size: f32, layer: bool) -> Field {
+    let kernel = kernel(Structure::Stills, pixels_per_24mm, size, layer);
+    Field { margin: kernel.radius, soft: Vec::new(), kernel }
+}
+
+pub(crate) struct Grain {
+    pub(crate) shared: Field,
+    pub(crate) layers: Option<Field>,
+    pub(crate) mix: Mix,
+}
+
+impl Grain {
+    pub(crate) fn new(frame: Size, p: &GrainParams) -> Grain {
+        let field = |layer: bool| {
+            let kernel = kernel(p.structure, frame.short_edge() as f64, p.size, layer);
+            let soft = soft_weights(frame, p);
+            Field { margin: kernel.radius + soft.len() / 2, soft, kernel }
+        };
+        let shared = field(false);
+        let layers = (p.structure == Structure::Stills && p.color > 0.0).then(|| field(true));
+        let mix = Mix::new(p, &shared, layers.as_ref());
+        Grain { shared, layers, mix }
+    }
+
+    pub(crate) fn layer_seeds(seed: u32) -> [u32; 3] {
+        [1, 2, 3].map(|k| seed.wrapping_add(k))
+    }
+
+    pub(crate) fn apply(
+        &self,
+        frame: Size,
+        out: Region,
+        seed: u32,
+        pixels: &mut [[f32; 3]],
+        update: impl Fn(usize, &mut [f32; 3], [f32; 3]) + Sync,
+    ) {
+        let layers = self.layers.as_ref().map(|field| (field, self.mix.layer));
+        apply_fields((&self.shared, self.mix.shared), layers, frame, out, seed, pixels, update);
+    }
+}
+
+pub(crate) fn apply_fields(
+    (shared, shared_weight): (&Field, f32),
+    layers: Option<(&Field, f32)>,
+    frame: Size,
+    out: Region,
+    seed: u32,
+    pixels: &mut [[f32; 3]],
+    update: impl Fn(usize, &mut [f32; 3], [f32; 3]) + Sync,
+) {
+    const BAND_ROWS: usize = 256;
+    let width = out.w.max(1);
+    for (band, slice) in pixels.chunks_mut(BAND_ROWS * width).enumerate() {
+        let start = band * BAND_ROWS;
+        let region = Region { y: out.y + start, h: slice.len() / width, ..out };
+        let common = shared.render(frame, region, seed);
+        let color = layers.map(|(field, weight)| (Grain::layer_seeds(seed).map(|s| field.render(frame, region, s)), weight));
+        slice.par_iter_mut().enumerate().for_each(|(i, pixel)| {
+            let z = shared_weight * common[i];
+            let noise = color.as_ref().map_or([z; 3], |(rgb, weight)| std::array::from_fn(|c| z + weight * rgb[c][i]));
+            update(start * width + i, pixel, noise);
+        });
+    }
 }
 
 pub(crate) struct Field {
@@ -306,79 +500,56 @@ pub(crate) struct Field {
     pub(crate) kernel: Arc<Kernel>,
 }
 
-impl Field {
-    pub(crate) fn new(frame: Size, p: &GrainParams) -> Field {
-        let kernel = kernel(frame.h, p.size);
-        let soft = soft_weights(frame, p);
-        Field { margin: kernel.radius + soft.len() / 2, soft, kernel }
+fn filter_row(dst: &mut [f32], source: &[f32], stride: usize, kernel: &[f32]) {
+    dst.fill(0.0);
+    for (tap, &weight) in kernel.iter().enumerate() {
+        for (value, &sample) in dst.iter_mut().zip(&source[tap * stride..]) {
+            *value += weight * sample;
+        }
     }
+}
 
+impl Field {
     pub(crate) fn origin(&self, frame: Size, out: Region) -> [i32; 2] {
         let m = self.margin as i32;
         [out.x as i32 - m - (frame.w / 2) as i32, out.y as i32 - m - (frame.h / 2) as i32]
     }
 
-    pub(crate) fn render(&self, frame: Size, out: Region, p: &GrainParams, tables: &Tables) -> Vec<f32> {
+    fn render(&self, frame: Size, out: Region, seed: u32) -> Vec<f32> {
         let (m, rs) = (self.margin, self.soft.len() / 2);
         let (nw, nh) = (out.w + 2 * m, out.h + 2 * m);
-        let [ox, oy] = self.origin(frame, out);
         let mut noise = vec![0.0f32; nw * nh];
-        noise.par_chunks_mut(nw).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = tables.white(ox + i as i32, oy + j as i32, p.seed);
-            }
-        });
-        let vh = out.h + 2 * rs;
-        let mut columns = vec![[0.0f32; RANK]; nw * vh];
-        columns.par_chunks_mut(nw).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                for (slot, b) in v.iter_mut().zip(&self.kernel.b) {
-                    let mut sum = 0.0f32;
-                    for (t, w) in b.iter().enumerate() {
-                        sum += w * noise[(j + t) * nw + i];
-                    }
-                    *slot = sum;
-                }
-            }
-        });
+        fill_noise(&mut noise, nw, self.origin(frame, out), seed);
         let zw = out.w + 2 * rs;
-        let mut field = vec![0.0f32; zw * vh];
-        field.par_chunks_mut(zw).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                let mut z = 0.0f32;
-                for (k, a) in self.kernel.a.iter().enumerate() {
-                    let mut sum = 0.0f32;
-                    for (t, w) in a.iter().enumerate() {
-                        sum += w * columns[j * nw + i + t][k];
+        let vh = out.h + 2 * rs;
+        let mut field = vec![0.0; zw * vh];
+        field.par_chunks_mut(zw).with_min_len(16).enumerate().for_each_init(
+            || (vec![0.0; nw], vec![0.0; zw]),
+            |(vertical, horizontal), (j, row)| {
+                let source = &noise[j * nw..];
+                for (a, b) in self.kernel.a.iter().zip(&self.kernel.b) {
+                    filter_row(vertical, source, nw, b);
+                    filter_row(horizontal, vertical, 1, a);
+                    for (value, &layer) in row.iter_mut().zip(horizontal.iter()) {
+                        *value += layer;
                     }
-                    z += sum;
                 }
-                *v = flatten(z);
-            }
-        });
+                for value in row {
+                    *value = flatten(*value);
+                }
+            },
+        );
         if self.soft.is_empty() {
             return field;
         }
-        let mut soft = vec![0.0f32; zw * out.h];
-        soft.par_chunks_mut(zw).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                let mut sum = 0.0f32;
-                for (t, w) in self.soft.iter().enumerate() {
-                    sum += w * field[(j + t) * zw + i];
-                }
-                *v = sum;
-            }
-        });
-        let mut out_field = vec![0.0f32; out.w * out.h];
-        out_field.par_chunks_mut(out.w).enumerate().for_each(|(j, row)| {
-            for (i, v) in row.iter_mut().enumerate() {
-                let mut sum = 0.0f32;
-                for (t, w) in self.soft.iter().enumerate() {
-                    sum += w * soft[j * zw + i + t];
-                }
-                *v = sum;
-            }
-        });
-        out_field
+        let mut softened = vec![0.0; out.w * out.h];
+        softened.par_chunks_mut(out.w).with_min_len(16).enumerate().for_each_init(
+            || vec![0.0; zw],
+            |vertical, (j, row)| {
+                filter_row(vertical, &field[j * zw..], zw, &self.soft);
+                filter_row(row, vertical, 1, &self.soft);
+            },
+        );
+        softened
     }
 }

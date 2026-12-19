@@ -51,38 +51,52 @@ impl RawImage {
         if lo + NEIGHBOURHOOD >= hi {
             return none;
         }
-        // why: Filmlab: counted in bands of rows in parallel and summed (whole counts: the same histogram), ~18 ms
-        // serial on a 24 MP mosaic
+        let bins = hi + 1;
         let bands = rayon::current_num_threads().clamp(1, 16).min(a.height.max(1));
         let band_rows = a.height.div_ceil(bands);
-        let parts: Vec<(Vec<[u32; 3]>, [u64; 3])> = (0..bands)
+        let cfa_w = cfa.width;
+        let parts: Vec<(Vec<[u32; 3]>, [u64; 3], [u64; 3])> = (0..bands)
             .into_par_iter()
             .map(|b| {
-                let mut hist = vec![[0u32; 3]; 65536];
+                let mut hist = vec![[0u32; 3]; bins];
                 let mut total = [0u64; 3];
+                let mut above_hi = [0u64; 3];
+                let mut colours = [0usize; 16];
                 for y in b * band_rows..((b + 1) * band_rows).min(a.height) {
                     let row = &d[(a.y + y) * self.width + a.x..][..a.width];
-                    let colours: Vec<usize> = (0..cfa.width).map(|x| cfa.color_at(a.x + x, a.y + y).min(2) as usize).collect();
-                    for run in row.chunks(cfa.width) {
-                        for (&v, &c) in run.iter().zip(&colours) {
+                    for (x, slot) in colours[..cfa_w].iter_mut().enumerate() {
+                        *slot = cfa.color_at(a.x + x, a.y + y).min(2) as usize;
+                    }
+                    let cols = &colours[..cfa_w];
+                    for run in row.chunks(cfa_w) {
+                        for (&v, &c) in run.iter().zip(cols) {
                             total[c] += 1;
-                            hist[v as usize][c] += 1;
+                            let vi = v as usize;
+                            if vi < bins {
+                                hist[vi][c] += 1;
+                            } else {
+                                above_hi[c] += 1;
+                            }
                         }
                     }
                 }
-                (hist, total)
+                (hist, total, above_hi)
             })
             .collect();
         let mut total = [0u64; 3];
-        for (_, t) in &parts {
+        let mut above_hi = [0u64; 3];
+        for (_, t, ab) in &parts {
             for c in 0..3 {
                 total[c] += t[c];
+                above_hi[c] += ab[c];
             }
         }
-        let mut hist = vec![[0u32; 3]; 65536];
-        hist.par_chunks_mut(4096).enumerate().for_each(|(i, chunk)| {
-            for (part, _) in &parts {
-                for (h, p) in chunk.iter_mut().zip(&part[i * 4096..]) {
+        let mut hist = vec![[0u32; 3]; bins];
+        let chunk_sz = (bins / bands.max(1)).max(1024);
+        hist.par_chunks_mut(chunk_sz).enumerate().for_each(|(i, chunk)| {
+            let start = i * chunk_sz;
+            for (part, _, _) in &parts {
+                for (h, p) in chunk.iter_mut().zip(&part[start..]) {
                     for c in 0..3 {
                         h[c] += p[c];
                     }
@@ -91,14 +105,13 @@ impl RawImage {
         });
         let mut out = none;
         for c in 0..3 {
-            // the most populated value of the upper half of the range
             let Some((v, n)) = (lo..hi).map(|v| (v, hist[v][c])).max_by_key(|&(v, n)| (n, v)) else { continue };
             if (n as f64) < (total[c] as f64 * MIN_SHARE).max(100.0) || v as f32 >= white - NEAR_WHITE * (white - black) {
                 continue;
             }
             let below: u64 = (v.saturating_sub(NEIGHBOURHOOD)..v).map(|u| hist[u][c] as u64).sum();
-            let from = (v + ((ABOVE_MARGIN * (white - black)) as usize).max(1) + 1).min(hist.len());
-            let above: u64 = hist[from..].iter().map(|h| h[c] as u64).sum();
+            let from = (v + ((ABOVE_MARGIN * (white - black)) as usize).max(1) + 1).min(bins);
+            let above: u64 = hist[from..].iter().map(|h| h[c] as u64).sum::<u64>() + above_hi[c];
             if n as f64 >= MIN_SPIKE * (below as f64 / NEIGHBOURHOOD as f64).max(1.0) && above as f64 <= MAX_ABOVE * n as f64 {
                 out[c] = Some(v as u16);
             }

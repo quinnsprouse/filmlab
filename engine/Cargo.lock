@@ -666,14 +666,18 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 name = "filmlab-engine"
 version = "0.1.0"
 dependencies = [
+ "lightcraft-color",
  "lightcraft-engine",
  "lightcraft-geom",
  "lightcraft-meta",
  "lightcraft-raster",
+ "lightcraft-raw",
+ "lightcraft-tiff",
  "png",
  "rayon",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -1254,6 +1258,7 @@ dependencies = [
  "lightcraft-color",
  "lightcraft-geom",
  "lightcraft-raster",
+ "miniz_oxide 0.8.9",
  "moxcms 0.9.1",
  "png",
  "rav1e",

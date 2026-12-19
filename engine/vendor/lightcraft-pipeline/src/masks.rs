@@ -6,6 +6,9 @@
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
+use std::hash::Hash;
+use std::sync::Arc;
+
 use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 use rayon::prelude::*;
@@ -26,35 +29,58 @@ pub enum MatteKind {
     Glasses,
 }
 
-/// Segmentation mattes that came with the source: 0..255 alpha planes, each covering the whole
-/// (EXIF-oriented) source image at its own resolution. Several mattes of one kind (e.g. one per
-/// person) are combined with max.
 #[derive(Clone, Default, PartialEq)]
 pub struct Mattes {
     mattes: Vec<(MatteKind, Image<u8>)>,
+    depth: Option<Arc<Image<f32>>>,
+    revision: u64,
+}
+
+fn next_matte_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for Mattes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.mattes.iter().map(|(k, m)| (k, m.width, m.height))).finish()
+        f.debug_list()
+            .entries(self.mattes.iter().map(|(k, m)| (k, m.width, m.height)))
+            .entries(self.depth.iter().map(|d| ("depth", d.width, d.height)))
+            .finish()
     }
 }
 
 impl Mattes {
-    /// Add a matte (empty ones are ignored).
     pub fn push(&mut self, kind: MatteKind, matte: Image<u8>) {
         if matte.width > 0 && matte.height > 0 && matte.data.len() == matte.width * matte.height {
             self.mattes.push((kind, matte));
+            self.revision = next_matte_revision();
         }
     }
 
+    pub fn with_depth(mut self, depth: Arc<Image<f32>>) -> Self {
+        if depth.width > 0 && depth.height > 0 && depth.data.len() == depth.width * depth.height {
+            self.depth = Some(depth);
+            self.revision = next_matte_revision();
+        }
+        self
+    }
+
+    pub fn depth(&self) -> Option<&Image<f32>> {
+        self.depth.as_deref()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.mattes.is_empty()
+        self.mattes.is_empty() && self.depth.is_none()
     }
 
     /// Memory held (bytes).
     pub fn bytes(&self) -> usize {
-        self.mattes.iter().map(|(_, m)| m.data.len()).sum()
+        self.mattes.iter().map(|(_, m)| m.data.len()).sum::<usize>() + self.depth.as_ref().map_or(0, |d| d.data.len() * size_of::<f32>())
     }
 
     fn of(&self, kinds: &[MatteKind]) -> Vec<&Image<u8>> {
@@ -96,8 +122,23 @@ impl Mattes {
 pub struct Evaluated {
     /// The mask's id ([`Mask::id`]).
     pub id: u32,
-    pub alpha: Plane,
+    pub base: Arc<Plane>,
     pub adjust: LocalAdjustments,
+}
+
+impl Evaluated {
+    pub fn gain(&self) -> f32 {
+        amount_gain(self.adjust.amount)
+    }
+
+    #[inline]
+    pub fn alpha_at(&self, i: usize, gain: f32) -> f32 {
+        self.base.data[i] * gain
+    }
+
+    pub fn alpha(&self) -> Plane {
+        scale_alpha(&self.base, self.adjust.amount)
+    }
 }
 
 #[inline]
@@ -110,26 +151,194 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 /// components, in order, with the same adjustments, and alphas of that size.
 pub fn same_masks(kept: &[Evaluated], masks: &[Mask], w: usize, h: usize) -> bool {
     let mut wanted = masks.iter().filter(|m| m.visible && !m.components.is_empty());
-    kept.iter().all(|k| (k.alpha.width, k.alpha.height) == (w, h) && wanted.next().is_some_and(|m| m.id == k.id && m.adjust == k.adjust)) && wanted.next().is_none()
+    kept.iter().all(|k| (k.base.width, k.base.height) == (w, h) && wanted.next().is_some_and(|m| m.id == k.id && m.adjust == k.adjust)) && wanted.next().is_none()
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
-    masks
+fn mask_uses_ev(m: &Mask, has_sky_matte: bool) -> bool {
+    m.components.iter().any(|c| match &c.shape {
+        MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } => true,
+        MaskShape::Sky => !has_sky_matte,
+        _ => false,
+    })
+}
+
+fn hash_f64(v: f64, h: &mut impl std::hash::Hasher) {
+    v.to_bits().hash(h);
+}
+
+fn hash_point(p: Point, h: &mut impl std::hash::Hasher) {
+    hash_f64(p.x, h);
+    hash_f64(p.y, h);
+}
+
+fn hash_seg(seg: &SegMask, h: &mut impl std::hash::Hasher) {
+    seg.side.hash(h);
+    seg.data.as_bytes().hash(h);
+    if let Some(r) = seg.rect {
+        1u8.hash(h);
+        for v in r {
+            hash_f64(v, h);
+        }
+    } else {
+        0u8.hash(h);
+    }
+}
+
+fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(shape).hash(h);
+    match shape {
+        MaskShape::Linear { start, end } => {
+            hash_point(*start, h);
+            hash_point(*end, h);
+        }
+        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+            hash_point(*center, h);
+            hash_f64(*rx, h);
+            hash_f64(*ry, h);
+            hash_f64(*angle, h);
+            hash_f64(*feather, h);
+            invert.hash(h);
+        }
+        MaskShape::Brush { strokes } => {
+            strokes.len().hash(h);
+            for s in strokes {
+                hash_f64(s.size, h);
+                hash_f64(s.feather, h);
+                hash_f64(s.flow, h);
+                hash_f64(s.density, h);
+                s.erase.hash(h);
+                s.auto_mask.hash(h);
+                s.points.len().hash(h);
+                for p in &s.points {
+                    hash_point(*p, h);
+                }
+            }
+        }
+        MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+            hash_f64(*lo, h);
+            hash_f64(*hi, h);
+            hash_f64(*lo_feather, h);
+            hash_f64(*hi_feather, h);
+        }
+        MaskShape::ColorRange { samples, refine } => {
+            samples.len().hash(h);
+            for s in samples {
+                for v in s {
+                    hash_f64(*v, h);
+                }
+            }
+            hash_f64(*refine, h);
+        }
+        MaskShape::Object { hint, exclude, seg, detail, edge } => {
+            hint.len().hash(h);
+            for p in hint {
+                hash_point(*p, h);
+            }
+            exclude.len().hash(h);
+            for p in exclude {
+                hash_point(*p, h);
+            }
+            if let Some(s) = seg {
+                1u8.hash(h);
+                hash_seg(s, h);
+            } else {
+                0u8.hash(h);
+            }
+            detail.len().hash(h);
+            for d in detail {
+                hash_seg(d, h);
+            }
+            hash_f64(*edge, h);
+        }
+        MaskShape::Prompt { text, seg, detail, edge } => {
+            text.hash(h);
+            if let Some(s) = seg {
+                1u8.hash(h);
+                hash_seg(s, h);
+            } else {
+                0u8.hash(h);
+            }
+            detail.len().hash(h);
+            for d in detail {
+                hash_seg(d, h);
+            }
+            hash_f64(*edge, h);
+        }
+        MaskShape::People { parts, .. } => {
+            parts.hash(h);
+        }
+        MaskShape::DepthRange { lo, hi, feather } => {
+            hash_f64(*lo, h);
+            hash_f64(*hi, h);
+            hash_f64(*feather, h);
+        }
+        MaskShape::Sky | MaskShape::Subject | MaskShape::Background | MaskShape::Landscape { .. } => {}
+    }
+}
+
+fn mask_base_key(m: &Mask, w: usize, h: usize, ev: f32, mattes: Option<&Mattes>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h_val = std::collections::hash_map::DefaultHasher::new();
+    let mattes_rev = mattes.map_or(0, Mattes::revision);
+    let has_sky_matte = mattes.is_some_and(|mt| !mt.of(&[MatteKind::Sky]).is_empty());
+    (m.id, w, h, m.refine.to_bits(), m.invert, mattes_rev).hash(&mut h_val);
+    if mask_uses_ev(m, has_sky_matte) {
+        ev.to_bits().hash(&mut h_val);
+    }
+    m.components.len().hash(&mut h_val);
+    for comp in &m.components {
+        std::mem::discriminant(&comp.op).hash(&mut h_val);
+        comp.invert.hash(&mut h_val);
+        hash_shape(&comp.shape, &mut h_val);
+    }
+    h_val.finish()
+}
+
+fn mask_has_seg(m: &Mask) -> bool {
+    m.components.iter().any(|c| matches!(&c.shape, MaskShape::Object { seg: Some(_), .. } | MaskShape::Prompt { seg: Some(_), .. }))
+}
+
+fn seg_feather(m: &Mask) -> f32 {
+    m.components
         .iter()
-        .filter(|m| m.visible && !m.components.is_empty())
-        .map(|m| Evaluated { id: m.id, alpha: evaluate_one(m, frame, w, h, img, log_l, ev, mattes), adjust: m.adjust })
-        .collect()
+        .filter_map(|c| match &c.shape {
+            MaskShape::Object { seg, detail, edge, .. } | MaskShape::Prompt { seg, detail, edge, .. } if seg.is_some() || !detail.is_empty() => {
+                Some((*edge / 100.0).clamp(0.0, 1.0) as f32)
+            }
+            _ => None,
+        })
+        .fold(0.0, f32::max)
 }
 
-/// The alpha plane of mask `m` (whether visible or not): its components combined, inverted and
-/// scaled by its amount.
+fn seg_cell_px(m: &Mask, frame: &Frame, w: usize) -> f32 {
+    let long = frame_px(frame, w).max(1.0);
+    let mut finest = long / 288.0;
+    for comp in &m.components {
+        let (seg, detail) = match &comp.shape {
+            MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } => (seg.as_ref(), detail.as_slice()),
+            _ => continue,
+        };
+        if let Some(s) = seg {
+            let span = s.bounds().map_or(1.0, |r| (r[2] - r[0]).max(r[3] - r[1])) as f32;
+            finest = finest.min((long * span) / s.side.max(1) as f32);
+        }
+        for d in detail {
+            let span = d.bounds().map_or(1.0, |r| (r[2] - r[0]).max(r[3] - r[1])) as f32;
+            finest = finest.min((long * span) / d.side.max(1) as f32);
+        }
+    }
+    finest
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
+fn evaluate_base(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
     let mut alpha = Plane::new(w, h);
     let mut first = true;
     for comp in &m.components {
+        if crate::stop::stopped() {
+            return alpha;
+        }
         let mut c = shape_alpha(&comp.shape, frame, w, h, img, log_l, ev, mattes);
         if comp.invert {
             c.data.par_iter_mut().for_each(|v| *v = 1.0 - *v);
@@ -148,21 +357,97 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
         });
         first = false;
     }
-    if m.refine > 0.0 {
-        // Refine Edges: the mask's edges follow the photo's (window up to ~4 % of the long edge,
-        // the width of a soft brush edge or gradient)
+    if m.refine > 0.0 && !crate::stop::stopped() {
         let k = (m.refine / 100.0).clamp(0.0, 1.0) as f32;
-        let sigma = (0.04 * frame.output_long(w, h) as f32 * k).max(1.0);
-        let refined = guided_cross(log_l, &alpha, sigma, 0.02);
-        alpha.data.par_iter_mut().zip(refined.data.par_iter()).for_each(|(a, r)| *a += (r - *a) * k.sqrt());
+        if mask_has_seg(m) {
+            let cell = seg_cell_px(m, frame, w);
+            alpha = refine_seg_alpha(img, &alpha, cell, k);
+        } else {
+            let sigma = (0.04 * frame.output_long(w, h) as f32 * k).max(1.0);
+            let refined = guided_cross(log_l, &alpha, sigma, 0.02);
+            alpha.data.par_iter_mut().zip(refined.data.par_iter()).for_each(|(a, r)| *a += (r - *a) * k.sqrt());
+        }
+    }
+    let feather = seg_feather(m);
+    if feather > 0.0 && !crate::stop::stopped() {
+        smooth_plane(&mut alpha, feather * 0.015 * frame_px(frame, w));
     }
     if m.invert {
         alpha.data.par_iter_mut().for_each(|v| *v = 1.0 - *v);
     }
-    let amt = (m.adjust.amount / 100.0) as f32;
-    if (amt - 1.0).abs() > 1e-6 {
-        alpha.data.par_iter_mut().for_each(|v| *v *= amt);
+    alpha
+}
+
+fn amount_gain(amount: f64) -> f32 {
+    let amt = (amount / 100.0) as f32;
+    if (amt - 1.0).abs() > 1e-6 { amt } else { 1.0 }
+}
+
+fn scale_plane(alpha: &mut Plane, amount: f64) {
+    let gain = amount_gain(amount);
+    if gain != 1.0 {
+        alpha.data.par_iter_mut().for_each(|v| *v *= gain);
     }
+}
+
+fn scale_alpha(base: &Plane, amount: f64) -> Plane {
+    let mut alpha = base.clone();
+    scale_plane(&mut alpha, amount);
+    alpha
+}
+
+/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
+    masks
+        .iter()
+        .filter(|m| m.visible && !m.components.is_empty())
+        .map(|m| Evaluated { id: m.id, base: Arc::new(evaluate_base(m, frame, w, h, img, log_l, ev, mattes)), adjust: m.adjust })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_cached(
+    masks: &[Mask],
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    img: &Rgb32f,
+    log_l: &Plane,
+    ev: f32,
+    mattes: Option<&Mattes>,
+    cache: &mut Vec<(u64, Arc<Plane>)>,
+) -> Vec<Evaluated> {
+    let mut next_cache = Vec::with_capacity(masks.len());
+    let mut out = Vec::with_capacity(masks.len());
+    for m in masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+        if crate::stop::stopped() {
+            return out;
+        }
+        let key = mask_base_key(m, w, h, ev, mattes);
+        let base = match cache.iter().find(|(k, p)| *k == key && (p.width, p.height) == (w, h)) {
+            Some((_, p)) => p.clone(),
+            None => {
+                let p = Arc::new(evaluate_base(m, frame, w, h, img, log_l, ev, mattes));
+                if crate::stop::stopped() {
+                    return out;
+                }
+                p
+            }
+        };
+        next_cache.push((key, base.clone()));
+        out.push(Evaluated { id: m.id, base, adjust: m.adjust });
+    }
+    *cache = next_cache;
+    out
+}
+
+/// The alpha plane of mask `m` (whether visible or not): its components combined, inverted and
+/// scaled by its amount.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
+    let mut alpha = evaluate_base(m, frame, w, h, img, log_l, ev, mattes);
+    scale_plane(&mut alpha, m.adjust.amount);
     alpha
 }
 
@@ -251,14 +536,9 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             smooth_plane(&mut out, 0.01 * frame_px(frame, w));
         }
         MaskShape::Object { seg, detail, edge, .. } | MaskShape::Prompt { seg, detail, edge, .. } if seg.is_some() || !detail.is_empty() => {
-            // Edge: below 0 a steeper transition (up to 8× the logits), above 0 feathered (up to
-            // 2 % of the long edge, so previews and exports match)
-            let e = (*edge / 100.0).clamp(-1.0, 1.0) as f32;
-            let gain = if e < 0.0 { 1.0 - 7.0 * e } else { 1.0 };
-            sample_seg(seg.as_ref(), detail, gain, frame, w, h, &mut out);
-            if e > 0.0 {
-                smooth_plane(&mut out, e * 0.02 * frame_px(frame, w));
-            }
+            let choke = (*edge / 100.0).clamp(-1.0, 0.0) as f32;
+            let logit = SegLogit { bias: CHOKE_BIAS * choke, gain: 1.0 - 7.0 * choke };
+            sample_seg(seg.as_ref(), detail, logit, frame, w, h, &mut out);
         }
         // not computed yet (no clicks, or a build without the model): nothing selected
         MaskShape::Object { hint, .. } if hint.is_empty() => {}
@@ -281,9 +561,63 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             s.data.iter_mut().for_each(|v| *v = 1.0 - *v);
             out = s;
         }
-        MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
+        MaskShape::DepthRange { lo, hi, feather } => {
+            if let Some(depth) = mattes.and_then(Mattes::depth) {
+                out = depth_range_alpha(depth, DepthBand::new(*lo, *hi, *feather), frame, w, h, img);
+            }
+        }
+        MaskShape::Landscape { .. } => {}
     }
     out
+}
+
+#[derive(Clone, Copy)]
+struct DepthBand {
+    lo: f32,
+    hi: f32,
+    feather: f32,
+}
+
+impl DepthBand {
+    fn new(lo: f64, hi: f64, feather: f64) -> DepthBand {
+        let (lo, hi) = (lo.min(hi) as f32, lo.max(hi) as f32);
+        DepthBand { lo, hi, feather: (feather as f32).max(1e-3) }
+    }
+
+    fn alpha(self, d: f32) -> f32 {
+        smooth(self.lo - self.feather, self.lo, d) * (1.0 - smooth(self.hi, self.hi + self.feather, d))
+    }
+}
+
+fn depth_range_alpha(depth: &Image<f32>, band: DepthBand, frame: &Frame, w: usize, h: usize, img: &Rgb32f) -> Plane {
+    let mut out = Plane::new(w, h);
+    resample_source(depth, frame, w, h, &mut out, |v, d| *v = band.alpha(d));
+    let radius = (frame.px_per_long(w) / 256.0).round().clamp(2.0, 8.0) as usize;
+    let snap = Snap { radius, eps: 3e-4 };
+    tiled(img, &out, snap.reach(), snap.halo(), |img, alpha| snap.run(img, alpha))
+}
+
+#[derive(Clone, Copy)]
+struct Snap {
+    radius: usize,
+    eps: f32,
+}
+
+impl Snap {
+    fn reach(self) -> usize {
+        band_reach(self.radius)
+    }
+
+    fn halo(self) -> usize {
+        band_reach(self.radius).max(2 * self.radius)
+    }
+
+    fn run(self, img: &Rgb32f, alpha: &[f32]) -> Vec<f32> {
+        let (w, h) = (img.width, img.height);
+        let guide = ColorGuide::from_rgb(img, w, h);
+        let band = boundary_band(alpha, w, h, self.radius);
+        guided_color_pass(&guide, alpha, &band, GuidedPass { radius: self.radius, eps: self.eps, blend: 1.0 })
+    }
 }
 
 /// A decoded [`SegMask`]: its logits and the normalized rectangle they cover.
@@ -302,8 +636,24 @@ impl SegGrid {
         n.x >= self.r[0] && n.x <= self.r[2] && n.y >= self.r[1] && n.y <= self.r[3]
     }
 
-    /// The bilinearly sampled logit at normalized image point `n` (cell centres at
-    /// `(i + 0.5) / side` of the rectangle).
+    fn inv_area(&self) -> f32 {
+        let area = ((self.r[2] - self.r[0]) * (self.r[3] - self.r[1])).max(0.005) as f32;
+        1.0 / area
+    }
+
+    fn border_weight(&self, n: Point) -> f32 {
+        const TAPER: f32 = 0.14;
+        let rw = (self.r[2] - self.r[0]).max(1e-6);
+        let rh = (self.r[3] - self.r[1]).max(1e-6);
+        let u = ((n.x - self.r[0]) / rw) as f32;
+        let v = ((n.y - self.r[1]) / rh) as f32;
+        let wx0 = if self.r[0] > 1e-4 { smooth(0.0, TAPER, u) } else { 1.0 };
+        let wx1 = if self.r[2] < 1.0 - 1e-4 { smooth(0.0, TAPER, 1.0 - u) } else { 1.0 };
+        let wy0 = if self.r[1] > 1e-4 { smooth(0.0, TAPER, v) } else { 1.0 };
+        let wy1 = if self.r[3] < 1.0 - 1e-4 { smooth(0.0, TAPER, 1.0 - v) } else { 1.0 };
+        wx0.min(wx1).min(wy0).min(wy1)
+    }
+
     fn logit(&self, n: Point) -> f32 {
         let side = self.side;
         let at = |x: usize, y: usize| self.logits.get(y.min(side - 1) * side + x.min(side - 1)).copied().unwrap_or(-16.0);
@@ -319,13 +669,16 @@ impl SegGrid {
     }
 }
 
-/// Stored model segmentations at each output pixel: the zoomed-in `detail` passes inside
-/// their rectangles (the highest of them where they overlap), the whole-photo `seg`
-/// elsewhere; the logit (times `gain`: > 1 is a harder edge) through a sigmoid. Damaged
-/// data selects nothing.
-fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Frame, w: usize, h: usize, out: &mut Plane) {
+const CHOKE_BIAS: f32 = 2.0;
+
+#[derive(Clone, Copy)]
+struct SegLogit {
+    bias: f32,
+    gain: f32,
+}
+
+fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], logit: SegLogit, frame: &Frame, w: usize, h: usize, out: &mut Plane) {
     let coarse = seg.and_then(SegGrid::new);
-    // (capped: a hostile document can hold many)
     let patches: Vec<SegGrid> = detail.iter().take(lightcraft_develop::segmask::MAX_DETAIL).filter_map(SegGrid::new).collect();
     if coarse.is_none() && patches.is_empty() {
         return;
@@ -334,9 +687,32 @@ fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Fram
     for_rows(&mut out.data, w, |y, row| {
         for (x, v) in row.iter_mut().enumerate() {
             let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-            let fine = patches.iter().filter(|p| p.contains(n)).map(|p| p.logit(n)).reduce(f32::max);
-            let l = fine.or_else(|| coarse.as_ref().map(|c| c.logit(n))).unwrap_or(-16.0);
-            *v = 1.0 / (1.0 + (-l * gain).exp());
+            let base = coarse.as_ref().filter(|c| c.contains(n)).map(|c| c.logit(n));
+            let mut fine_sum = 0.0f32;
+            let mut w_sum = 0.0f32;
+            let mut w_max = 0.0f32;
+            let mut fine_any = None;
+            for p in &patches {
+                if p.contains(n) {
+                    let fl = p.logit(n);
+                    let bw = p.border_weight(n);
+                    fine_any = Some(fine_any.map_or(fl, |prev: f32| prev.max(fl)));
+                    if bw > 0.0 {
+                        let wt = bw * p.inv_area();
+                        fine_sum += fl * wt;
+                        w_sum += wt;
+                        w_max = w_max.max(bw);
+                    }
+                }
+            }
+            let l = match (base, w_sum > 0.0, fine_any) {
+                (Some(b), true, _) => b + w_max * ((fine_sum / w_sum) - b),
+                (Some(b), false, _) => b,
+                (None, _, Some(f)) => f,
+                (None, _, None) => -16.0,
+            };
+            let raw = 1.0 / (1.0 + (-(l + logit.bias) * logit.gain).exp());
+            *v = ((raw - 0.03) / 0.94).clamp(0.0, 1.0);
         }
     });
 }
@@ -354,35 +730,40 @@ fn smooth_plane(p: &mut Plane, sigma: f32) {
 /// first when the output is much smaller than the matte, bilinear otherwise.
 fn matte_alpha(mattes: &[&Image<u8>], frame: &Frame, w: usize, h: usize) -> Plane {
     let mut out = Plane::new(w, h);
-    let o2t = frame.out_to_oriented(w, h);
-    let ppl = frame.px_per_long(w).max(1e-9);
     for m in mattes {
-        let oriented =
-            if frame.orient == Orientation::Normal { std::borrow::Cow::Borrowed(*m) } else { std::borrow::Cow::Owned(m.oriented(frame.orient)) };
-        // matte px per output px
-        let k = oriented.width as f64 / frame.ow * frame.ow.max(frame.oh) / ppl;
-        let base = box_down(&oriented, if k >= 2.0 { (k.floor() as usize).min(64) } else { 1 });
-        let (sx, sy) = ((base.width as f64 / frame.ow) as f32, (base.height as f64 / frame.oh) as f32);
-        for_rows(&mut out.data, w, |y, row| {
-            for (x, v) in row.iter_mut().enumerate() {
-                let s = match &frame.warp {
-                    Some(wp) => {
-                        let Some((_, s)) = wp.frame(&o2t, x, y) else {
-                            continue;
-                        };
-                        s
-                    }
-                    None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
-                };
-                *v = v.max(bilinear(&base, s.x as f32 * sx, s.y as f32 * sy) / 255.0);
-            }
-        });
+        resample_source(m, frame, w, h, &mut out, |v, s| *v = v.max(s / 255.0));
     }
     out
 }
 
-/// `m` area-averaged by `f × f` (0..255 values kept); `f == 1` converts only.
-fn box_down(m: &Image<u8>, f: usize) -> Plane {
+fn resample_source<T>(src: &Image<T>, frame: &Frame, w: usize, h: usize, out: &mut Plane, put: impl Fn(&mut f32, f32) + Sync + Send)
+where
+    T: Copy + Default + Send + Sync + Into<f32>,
+{
+    let o2t = frame.out_to_oriented(w, h);
+    let ppl = frame.px_per_long(w).max(1e-9);
+    let oriented = if frame.orient == Orientation::Normal { std::borrow::Cow::Borrowed(src) } else { std::borrow::Cow::Owned(src.oriented(frame.orient)) };
+    let k = oriented.width as f64 / frame.ow * frame.ow.max(frame.oh) / ppl;
+    let base = box_down(&oriented, if k >= 2.0 { (k.floor() as usize).min(64) } else { 1 });
+    let (sx, sy) = ((base.width as f64 / frame.ow) as f32, (base.height as f64 / frame.oh) as f32);
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let s = match &frame.warp {
+                Some(wp) => {
+                    let Some((_, s)) = wp.frame(&o2t, x, y) else {
+                        continue;
+                    };
+                    s
+                }
+                None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
+            };
+            put(v, bilinear(&base, s.x as f32 * sx, s.y as f32 * sy));
+        }
+    });
+}
+
+/// `m` area-averaged by `f × f` (values kept); `f == 1` converts only.
+fn box_down<T: Copy + Sync + Into<f32>>(m: &Image<T>, f: usize) -> Plane {
     let f = f.max(1);
     let (bw, bh) = (m.width.div_ceil(f).max(1), m.height.div_ceil(f).max(1));
     let mut out = Plane::new(bw, bh);
@@ -390,10 +771,10 @@ fn box_down(m: &Image<u8>, f: usize) -> Plane {
         let rows = by * f..((by + 1) * f).min(m.height);
         for (bx, v) in row.iter_mut().enumerate() {
             let cols = bx * f..((bx + 1) * f).min(m.width);
-            let (mut sum, mut n) = (0u32, 0u32);
+            let (mut sum, mut n) = (0.0f64, 0u32);
             for y in rows.clone() {
                 for x in cols.clone() {
-                    sum += m.data.get(y * m.width + x).copied().unwrap_or(0) as u32;
+                    sum += f64::from(m.data.get(y * m.width + x).map_or(0.0, |&v| v.into()));
                     n += 1;
                 }
             }
@@ -625,65 +1006,546 @@ pub fn auto_refine(r: f64) -> (f32, f32) {
 /// guide's.
 pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
     use lightcraft_raster::blur::gaussian;
-    let mi = gaussian(guide, sigma);
-    let mp = gaussian(p, sigma);
-    let cip = gaussian(&guide.zip_map(p, |a, b| a * b), sigma);
-    let cii = gaussian(&guide.map(|a| a * a), sigma);
+    let ((mi, cii), (mp, cip)) = rayon::join(
+        || rayon::join(|| gaussian(guide, sigma), || gaussian(&guide.map(|a| a * a), sigma)),
+        || rayon::join(|| gaussian(p, sigma), || gaussian(&guide.zip_map(p, |a, b| a * b), sigma)),
+    );
     let mut a = Plane::new(p.width, p.height);
     let mut b = Plane::new(p.width, p.height);
-    // (pixel by pixel as before, in parallel)
     a.data.par_iter_mut().zip(b.data.par_iter_mut()).enumerate().for_each(|(i, (a, b))| {
         let var = (cii.data[i] - mi.data[i] * mi.data[i]).max(0.0);
         let k = (cip.data[i] - mi.data[i] * mp.data[i]) / (var + eps);
         *a = k;
         *b = mp.data[i] - k * mi.data[i];
     });
-    let (ma, mb) = (gaussian(&a, sigma), gaussian(&b, sigma));
+    let (ma, mb) = rayon::join(|| gaussian(&a, sigma), || gaussian(&b, sigma));
     let mut q = Plane::new(p.width, p.height);
     q.data.par_iter_mut().enumerate().for_each(|(i, q)| *q = (ma.data[i] * guide.data[i] + mb.data[i]).clamp(0.0, 1.0));
     q
 }
 
+fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || r == 0 {
+        return src.to_vec();
+    }
+    let mut horiz = vec![0.0f32; w * h];
+    horiz.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let row = &src[y * w..(y + 1) * w];
+        let mut prefix = Vec::with_capacity(w + 1);
+        prefix.push(0.0f64);
+        let mut acc = 0.0f64;
+        for &v in row {
+            acc += f64::from(v);
+            prefix.push(acc);
+        }
+        for (x, slot) in dst.iter_mut().enumerate() {
+            let lo = x.saturating_sub(r);
+            let hi = (x + r + 1).min(w);
+            *slot = ((prefix[hi] - prefix[lo]) / (hi - lo) as f64) as f32;
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    let mut cols = vec![0.0f64; (h + 1) * w];
+    for y in 0..h {
+        let prev = y * w;
+        let curr = (y + 1) * w;
+        let hrow = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            cols[curr + x] = cols[prev + x] + f64::from(hrow[x]);
+        }
+    }
+    out.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let lo = y.saturating_sub(r);
+        let hi = (y + r + 1).min(h);
+        let inv = 1.0 / (hi - lo) as f64;
+        let p_lo = &cols[lo * w..(lo + 1) * w];
+        let p_hi = &cols[hi * w..(hi + 1) * w];
+        for x in 0..w {
+            dst[x] = ((p_hi[x] - p_lo[x]) * inv) as f32;
+        }
+    });
+    out
+}
+
+fn solve_sym3(s00: f32, s01: f32, s02: f32, s11: f32, s12: f32, s22: f32, b: [f32; 3]) -> [f32; 3] {
+    let l00 = s00.max(1e-7).sqrt();
+    let l10 = s01 / l00;
+    let l20 = s02 / l00;
+    let l11 = (s11 - l10 * l10).max(1e-7).sqrt();
+    let l21 = (s12 - l20 * l10) / l11;
+    let l22 = (s22 - l20 * l20 - l21 * l21).max(1e-7).sqrt();
+    let y0 = b[0] / l00;
+    let y1 = (b[1] - l10 * y0) / l11;
+    let y2 = (b[2] - l20 * y0 - l21 * y1) / l22;
+    let x2 = y2 / l22;
+    let x1 = (y1 - l21 * x2) / l11;
+    let x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+    [x0, x1, x2]
+}
+
+struct ColorGuide {
+    w: usize,
+    h: usize,
+    g0: Vec<f32>,
+    g1: Vec<f32>,
+    g2: Vec<f32>,
+}
+
+struct GuidedPass {
+    radius: usize,
+    eps: f32,
+    blend: f32,
+}
+
+impl ColorGuide {
+    fn from_rgb(img: &Rgb32f, w: usize, h: usize) -> Self {
+        let n = w * h;
+        let mut g0 = vec![0.0f32; n];
+        let mut g1 = vec![0.0f32; n];
+        let mut g2 = vec![0.0f32; n];
+        g0.par_chunks_mut(w)
+            .zip(g1.par_chunks_mut(w))
+            .zip(g2.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y, ((r0, r1), r2))| {
+                let row = y * w;
+                for x in 0..w {
+                    let c = img.data[row + x].map(|v| {
+                        let v = v.max(0.0);
+                        v / (1.0 + v)
+                    });
+                    let lab = lightcraft_color::perceptual::oklab_from_2020(c);
+                    r0[x] = lab[0];
+                    r1[x] = lab[1] * 2.0;
+                    r2[x] = lab[2] * 2.0;
+                }
+            });
+        ColorGuide { w, h, g0, g1, g2 }
+    }
+}
+
+fn boundary_band(alpha: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let mut seed = vec![0.0f32; w * h];
+    seed.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
+        let row = y * w;
+        for (x, slot) in row_out.iter_mut().enumerate() {
+            let i = row + x;
+            let a = alpha[i];
+            let uncertain = (1.0 - (2.0 * a - 1.0).abs()).clamp(0.0, 1.0);
+            let mut crossing = uncertain > 0.06;
+            if !crossing && x + 1 < w && (a >= 0.5) != (alpha[i + 1] >= 0.5) {
+                crossing = true;
+            }
+            if !crossing && y + 1 < h && (a >= 0.5) != (alpha[i + w] >= 0.5) {
+                crossing = true;
+            }
+            *slot = if crossing { 1.0 } else { uncertain };
+        }
+    });
+    let mut dilated = box_mean(&seed, w, h, radius);
+    let scale = (2 * radius + 1) as f32;
+    dilated.par_iter_mut().for_each(|v| *v = (*v * scale).min(1.0));
+    box_mean(&dilated, w, h, (radius / 3).max(1))
+}
+
+fn guided_color_pass(guide: &ColorGuide, src: &[f32], band: &[f32], pass: GuidedPass) -> Vec<f32> {
+    let (w, h) = (guide.w, guide.h);
+    let GuidedPass { radius, eps, blend } = pass;
+    let n = w * h;
+    if n == 0 || radius == 0 || blend <= 0.0 {
+        return src.to_vec();
+    }
+    let (m0, m1) = rayon::join(|| box_mean(&guide.g0, w, h, radius), || box_mean(&guide.g1, w, h, radius));
+    let (m2, mp) = rayon::join(|| box_mean(&guide.g2, w, h, radius), || box_mean(src, w, h, radius));
+    let prod = |a: &[f32], b: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        out.par_iter_mut().enumerate().for_each(|(i, v)| *v = a[i] * b[i]);
+        box_mean(&out, w, h, radius)
+    };
+    let ((c00, c01), (c02, c11)) = rayon::join(
+        || rayon::join(|| prod(&guide.g0, &guide.g0), || prod(&guide.g0, &guide.g1)),
+        || rayon::join(|| prod(&guide.g0, &guide.g2), || prod(&guide.g1, &guide.g1)),
+    );
+    let ((c12, c22), (cp0, (cp1, cp2))) = rayon::join(
+        || rayon::join(|| prod(&guide.g1, &guide.g2), || prod(&guide.g2, &guide.g2)),
+        || rayon::join(|| prod(&guide.g0, src), || rayon::join(|| prod(&guide.g1, src), || prod(&guide.g2, src))),
+    );
+    let mut a0 = vec![0.0f32; n];
+    let mut a1 = vec![0.0f32; n];
+    let mut a2 = vec![0.0f32; n];
+    let mut b_coef = vec![0.0f32; n];
+    a0.par_iter_mut()
+        .zip(a1.par_iter_mut())
+        .zip(a2.par_iter_mut())
+        .zip(b_coef.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (((k0, k1), k2), kb))| {
+            let s00 = (c00[i] - m0[i] * m0[i]).max(0.0) + eps;
+            let s01 = c01[i] - m0[i] * m1[i];
+            let s02 = c02[i] - m0[i] * m2[i];
+            let s11 = (c11[i] - m1[i] * m1[i]).max(0.0) + eps;
+            let s12 = c12[i] - m1[i] * m2[i];
+            let s22 = (c22[i] - m2[i] * m2[i]).max(0.0) + eps;
+            let rhs = [cp0[i] - m0[i] * mp[i], cp1[i] - m1[i] * mp[i], cp2[i] - m2[i] * mp[i]];
+            let sol = solve_sym3(s00, s01, s02, s11, s12, s22, rhs);
+            *k0 = sol[0];
+            *k1 = sol[1];
+            *k2 = sol[2];
+            *kb = mp[i] - sol[0] * m0[i] - sol[1] * m1[i] - sol[2] * m2[i];
+        });
+    let ((ma0, ma1), (ma2, mb)) = rayon::join(
+        || rayon::join(|| box_mean(&a0, w, h, radius), || box_mean(&a1, w, h, radius)),
+        || rayon::join(|| box_mean(&a2, w, h, radius), || box_mean(&b_coef, w, h, radius)),
+    );
+    let mut out = vec![0.0f32; n];
+    let k = blend.clamp(0.0, 1.0);
+    out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+        let bw = smooth(0.015, 0.18, band[i]) * k;
+        if bw <= 1e-4 {
+            *slot = src[i];
+        } else {
+            let q = (ma0[i] * guide.g0[i] + ma1[i] * guide.g1[i] + ma2[i] * guide.g2[i] + mb[i]).clamp(0.0, 1.0);
+            *slot = src[i] + (q - src[i]) * bw;
+        }
+    });
+    out
+}
+
+fn trimap_color_line(guide: &ColorGuide, p: &[f32], collar: &[f32], r_sample: usize, strength: f32) -> Vec<f32> {
+    let (w, h) = (guide.w, guide.h);
+    let n = w * h;
+    if n == 0 || r_sample == 0 || strength <= 1e-3 {
+        return p.to_vec();
+    }
+    let mut sure_fg = vec![0.0f32; n];
+    let mut sure_bg = vec![0.0f32; n];
+    sure_fg.par_iter_mut().zip(sure_bg.par_iter_mut()).enumerate().for_each(|(i, (f, b))| {
+        let outside_collar = 1.0 - smooth(0.015, 0.14, collar[i]);
+        let a = p[i].clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        *f = a * a * outside_collar;
+        *b = inv * inv * outside_collar;
+    });
+    let wmean = |wt: &[f32], ch: &[f32]| -> Vec<f32> {
+        let mut prod = vec![0.0f32; n];
+        prod.par_iter_mut().enumerate().for_each(|(i, v)| *v = wt[i] * ch[i]);
+        box_mean(&prod, w, h, r_sample)
+    };
+    let ((swf, (f0, (f1, f2))), (swb, (b0, (b1, b2)))) = rayon::join(
+        || {
+            rayon::join(
+                || box_mean(&sure_fg, w, h, r_sample),
+                || rayon::join(|| wmean(&sure_fg, &guide.g0), || rayon::join(|| wmean(&sure_fg, &guide.g1), || wmean(&sure_fg, &guide.g2))),
+            )
+        },
+        || {
+            rayon::join(
+                || box_mean(&sure_bg, w, h, r_sample),
+                || rayon::join(|| wmean(&sure_bg, &guide.g0), || rayon::join(|| wmean(&sure_bg, &guide.g1), || wmean(&sure_bg, &guide.g2))),
+            )
+        },
+    );
+    let mut out = vec![0.0f32; n];
+    out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+        let base = p[i];
+        let bw = smooth(0.01, 0.12, collar[i]) * strength;
+        if bw <= 1e-4 {
+            *slot = base;
+            return;
+        }
+        let sf = swf[i];
+        let sb = swb[i];
+        if sf < 0.01 || sb < 0.01 {
+            *slot = base;
+            return;
+        }
+        let fg = [f0[i] / sf, f1[i] / sf, f2[i] / sf];
+        let bg = [b0[i] / sb, b1[i] / sb, b2[i] / sb];
+        let d = [fg[0] - bg[0], fg[1] - bg[1], fg[2] - bg[2]];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let dist = d2.sqrt();
+        if dist < 0.04 {
+            *slot = base;
+            return;
+        }
+        let pix = [guide.g0[i] - bg[0], guide.g1[i] - bg[1], guide.g2[i] - bg[2]];
+        let t = ((pix[0] * d[0] + pix[1] * d[1] + pix[2] * d[2]) / (d2 + 1e-5)).clamp(0.0, 1.0);
+        let r0 = pix[0] - t * d[0];
+        let r1 = pix[1] - t * d[1];
+        let r2 = pix[2] - t * d[2];
+        let perp = (r0 * r0 + r1 * r1 + r2 * r2).sqrt();
+        let sep = smooth(0.04, 0.16, dist);
+        let col = 1.0 - smooth(0.28, 0.72, perp / (dist + 0.02));
+        let k = bw * sep * col;
+        *slot = base + (t - base) * k;
+    });
+    out
+}
+
+fn refine_seg_alpha(img: &Rgb32f, p: &Plane, cell_px: f32, strength: f32) -> Plane {
+    if p.width == 0 || p.height == 0 || strength <= 0.0 {
+        return p.clone();
+    }
+    let refine = SegRefine::new(cell_px, strength);
+    tiled(img, p, refine.reach(), refine.halo(), |img, alpha| refine.run(img, alpha))
+}
+
+#[derive(Clone, Copy)]
+struct SegRefine {
+    r1: usize,
+    r_sample: usize,
+    r2: usize,
+    snap: f32,
+    cl_weight: f32,
+}
+
+impl SegRefine {
+    fn new(cell_px: f32, strength: f32) -> SegRefine {
+        let r1 = (cell_px * (1.5 + 1.0 * strength)).round().clamp(5.0, 28.0) as usize;
+        SegRefine {
+            r1,
+            r_sample: (r1 * 3 + 4).clamp(12, 64),
+            r2: (cell_px * 0.45).round().clamp(2.0, 6.0) as usize,
+            snap: smooth(0.0, 0.35, strength),
+            cl_weight: smooth(0.05, 0.45, strength),
+        }
+    }
+
+    fn stage1_radius(self) -> usize {
+        self.r1.min(12)
+    }
+
+    fn reach(self) -> usize {
+        band_reach(self.r1) + band_reach(self.r2)
+    }
+
+    fn halo(self) -> usize {
+        band_reach(self.r1) + self.r_sample + 2 * self.stage1_radius() + band_reach(self.r2).max(2 * self.r2)
+    }
+
+    fn run(self, img: &Rgb32f, alpha: &[f32]) -> Vec<f32> {
+        let (w, h) = (img.width, img.height);
+        let guide = ColorGuide::from_rgb(img, w, h);
+        let collar = boundary_band(alpha, w, h, self.r1);
+        let snapped = trimap_color_line(&guide, alpha, &collar, self.r_sample, self.cl_weight);
+        let stage1 = guided_color_pass(&guide, &snapped, &collar, GuidedPass { radius: self.stage1_radius(), eps: 3e-4, blend: self.snap });
+        let band2 = boundary_band(&stage1, w, h, self.r2);
+        guided_color_pass(&guide, &stage1, &band2, GuidedPass { radius: self.r2, eps: 8e-5, blend: self.snap })
+    }
+}
+
+fn band_reach(radius: usize) -> usize {
+    1 + radius + (radius / 3).max(1)
+}
+
+const REFINE_TILE: usize = 256;
+const SMALL_FRAME: usize = 320;
+const SETTLED: f32 = 0.005;
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl Rect {
+    fn grown(self, by: usize, w: usize, h: usize) -> Rect {
+        Rect { x0: self.x0.saturating_sub(by), y0: self.y0.saturating_sub(by), x1: (self.x1 + by).min(w), y1: (self.y1 + by).min(h) }
+    }
+
+    fn width(self) -> usize {
+        self.x1 - self.x0
+    }
+
+    fn height(self) -> usize {
+        self.y1 - self.y0
+    }
+}
+
+fn crop<T: Copy + Default + Send + Sync>(src: &Image<T>, r: Rect) -> Image<T> {
+    let mut out = Image::<T>::new(r.width(), r.height());
+    let rw = r.width();
+    out.data.par_chunks_mut(rw).enumerate().for_each(|(j, dst)| {
+        let row = (r.y0 + j) * src.width + r.x0;
+        dst.copy_from_slice(&src.data[row..row + rw]);
+    });
+    out
+}
+
+fn settled(p: &Plane, r: Rect) -> bool {
+    let first = p.data[r.y0 * p.width + r.x0];
+    let side = |v: f32| if first <= SETTLED { v <= SETTLED } else { v >= 1.0 - SETTLED };
+    (first <= SETTLED || first >= 1.0 - SETTLED) && (r.y0..r.y1).all(|y| p.data[y * p.width + r.x0..y * p.width + r.x1].iter().all(|&v| side(v)))
+}
+
+fn tiled(img: &Rgb32f, p: &Plane, reach: usize, halo: usize, run: impl Fn(&Rgb32f, &[f32]) -> Vec<f32> + Sync) -> Plane {
+    let (w, h) = (p.width, p.height);
+    if w <= SMALL_FRAME && h <= SMALL_FRAME {
+        return Plane { width: w, height: h, data: run(img, &p.data) };
+    }
+    let (tx, ty) = (w.div_ceil(REFINE_TILE), h.div_ceil(REFINE_TILE));
+    let refined: Vec<(Rect, Vec<f32>)> = (0..tx * ty)
+        .into_par_iter()
+        .filter_map(|t| {
+            let (x0, y0) = ((t % tx) * REFINE_TILE, (t / tx) * REFINE_TILE);
+            let tile = Rect { x0, y0, x1: (x0 + REFINE_TILE).min(w), y1: (y0 + REFINE_TILE).min(h) };
+            if crate::stop::stopped() || settled(p, tile.grown(reach, w, h)) {
+                return None;
+            }
+            let window = tile.grown(halo, w, h);
+            let q = run(&crop(img, window), &crop(p, window).data);
+            let (ox, ww) = (tile.x0 - window.x0, window.width());
+            let interior = (tile.y0..tile.y1).flat_map(|y| {
+                let row = (y - window.y0) * ww + ox;
+                q[row..row + tile.width()].iter().copied()
+            });
+            Some((tile, interior.collect()))
+        })
+        .collect();
+    let mut out = p.clone();
+    for (tile, data) in refined {
+        for (j, src) in data.chunks_exact(tile.width()).enumerate() {
+            let row = (tile.y0 + j) * w;
+            out.data[row + tile.x0..row + tile.x1].copy_from_slice(src);
+        }
+    }
+    out
+}
+
 /// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
+fn guided_cross_region(guide: &Plane, p: &Plane, sigma: f32, eps: f32, bounds: (usize, usize, usize, usize)) -> Plane {
+    let (w, h) = (p.width, p.height);
+    let (sx0, sy0, sx1, sy1) = bounds;
+    let pad = lightcraft_raster::blur::radii_for(sigma, w, h).map_or(0, |r| 2 * (r[0] + r[1] + r[2]) + 2);
+    let bx0 = sx0.saturating_sub(pad);
+    let by0 = sy0.saturating_sub(pad);
+    let bx1 = (sx1 + pad).min(w);
+    let by1 = (sy1 + pad).min(h);
+    let (bw, bh) = (bx1.saturating_sub(bx0), by1.saturating_sub(by0));
+    if bw == 0 || bh == 0 {
+        return Plane::new(w, h);
+    }
+    if bw * bh * 4 >= w * h * 3 {
+        return guided_cross(guide, p, sigma, eps);
+    }
+    let crop = |src: &Plane| {
+        let mut sub = Plane::new(bw, bh);
+        sub.data.par_chunks_mut(bw).enumerate().for_each(|(j, dst)| {
+            let row = (by0 + j) * w + bx0;
+            dst.copy_from_slice(&src.data[row..row + bw]);
+        });
+        sub
+    };
+    let sub_q = guided_cross(&crop(guide), &crop(p), sigma, eps);
+    let mut full = Plane::new(w, h);
+    full.data[by0 * w..by1 * w].par_chunks_mut(w).enumerate().for_each(|(j, dst)| {
+        let row = j * bw;
+        dst[bx0..bx1].copy_from_slice(&sub_q.data[row..row + bw]);
+    });
+    full
+}
+
 fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, out: &mut Plane) {
     if w == 0 || h == 0 {
         return;
     }
+    struct PreparedDab {
+        cx: f64,
+        cy: f64,
+        r: f64,
+        r2: f64,
+        hard: f64,
+        flow: f32,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        refc: Option<(f32, [f32; 3])>,
+    }
     for s in strokes {
+        if crate::stop::stopped() {
+            return;
+        }
         let bd = brush_dabs(s, frame, w, h);
         let (dens, erase, auto) = (bd.density, bd.erase, bd.auto);
-        let mut stroke_alpha = Plane::new(w, h);
+        let mut prepared = Vec::with_capacity(bd.dabs.len());
+        let (mut sx0, mut sy0, mut sx1, mut sy1) = (w, h, 0usize, 0usize);
         for (k, d) in bd.dabs.iter().enumerate() {
             let (r, hard, flow) = bd.dab(k);
+            let x0 = (d.x - r).floor().max(0.0) as usize;
+            let x1 = ((d.x + r).ceil().max(0.0) as usize).min(w);
+            let y0 = (d.y - r).floor().max(0.0) as usize;
+            let y1 = ((d.y + r).ceil().max(0.0) as usize).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            sx0 = sx0.min(x0);
+            sy0 = sy0.min(y0);
+            sx1 = sx1.max(x1);
+            sy1 = sy1.max(y1);
             let refc = auto.then(|| {
                 let j = dab_pixel(*d, w, h);
                 (log_l.data[j], chromaticity(img.data[j]))
             });
-            let (x0, x1) = (((d.x - r).floor().max(0.0)) as usize, ((d.x + r).ceil().max(0.0) as usize).min(w));
-            let (y0, y1) = (((d.y - r).floor().max(0.0)) as usize, ((d.y + r).ceil().max(0.0) as usize).min(h));
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(*d);
-                    if dd > r {
+            prepared.push(PreparedDab { cx: d.x, cy: d.y, r, r2: r * r, hard, flow, x0, x1, y0, y1, refc });
+        }
+        if sx0 >= sx1 || sy0 >= sy1 {
+            continue;
+        }
+        let bw = sx1 - sx0;
+        let bh = sy1 - sy0;
+        let chromas: Vec<[f32; 3]> = if auto {
+            let mut ch = vec![[0.0f32; 3]; bw * bh];
+            ch.par_chunks_mut(bw).enumerate().for_each(|(j, row)| {
+                let src = &img.data[(sy0 + j) * w + sx0..(sy0 + j) * w + sx1];
+                for (dst, &px) in row.iter_mut().zip(src) {
+                    *dst = chromaticity(px);
+                }
+            });
+            ch
+        } else {
+            Vec::new()
+        };
+        let mut stroke_alpha = Plane::new(w, h);
+        stroke_alpha.data[sy0 * w..sy1 * w].par_chunks_mut(w).enumerate().for_each(|(row_idx, row)| {
+            if row_idx & 31 == 0 && crate::stop::stopped() {
+                return;
+            }
+            let y = sy0 + row_idx;
+            let py = y as f64 + 0.5;
+            let log_row = &log_l.data[y * w..(y + 1) * w];
+            let ch_row = if auto { &chromas[row_idx * bw..(row_idx + 1) * bw] } else { &[] };
+            for dab in &prepared {
+                if y < dab.y0 || y >= dab.y1 {
+                    continue;
+                }
+                let dy = py - dab.cy;
+                let dy2 = dy * dy;
+                for x in dab.x0..dab.x1 {
+                    let dx = (x as f64 + 0.5) - dab.cx;
+                    let d2 = dx * dx + dy2;
+                    if d2 > dab.r2 {
                         continue;
                     }
-                    let mut a = dab_alpha(dd, r, hard);
-                    let i = y * w + x;
-                    if let Some((rl, rch)) = refc {
-                        a *= auto_similarity(log_l.data[i], chromaticity(img.data[i]), rl, rch);
+                    let dd = d2.sqrt();
+                    let mut a = dab_alpha(dd, dab.r, dab.hard);
+                    if let Some((rl, rch)) = dab.refc {
+                        a *= auto_similarity(log_row[x], ch_row[x - sx0], rl, rch);
                     }
-                    let v = &mut stroke_alpha.data[i];
-                    // flow accumulates within a stroke up to density
-                    *v = accumulate(*v, a, flow, dens);
+                    row[x] = accumulate(row[x], a, dab.flow, dens);
                 }
             }
+        });
+        if crate::stop::stopped() {
+            return;
         }
         if auto {
             let (sigma, eps) = auto_refine(bd.r);
-            let q = guided_cross(log_l, &stroke_alpha, sigma, eps);
-            // the refinement fills gaps along edges; it never takes paint away
+            let q = guided_cross_region(log_l, &stroke_alpha, sigma, eps, (sx0, sy0, sx1, sy1));
             stroke_alpha = stroke_alpha.zip_map(&q, f32::max);
         }
         out.data.par_iter_mut().zip(stroke_alpha.data.par_iter()).for_each(|(o, a)| *o = if erase { *o * (1.0 - a) } else { o.max(*a) });
@@ -806,7 +1668,7 @@ mod tests {
         assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01);
         let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape }], ..Default::default() };
         let e = evaluate(&[m], &f, 100, 100, &img, &l, 0.0, None);
-        assert!(e[0].alpha.get(50, 50) < 0.01);
+        assert!(e[0].alpha().get(50, 50) < 0.01);
     }
 
     /// Issue #517: dabs along a long segment (a fast stroke: two pointer samples far apart) are at
@@ -895,7 +1757,7 @@ mod tests {
             ..Default::default()
         };
         let e = evaluate(&[m], &f, 200, 100, &img, &l, 0.0, None);
-        let a = &e[0].alpha;
+        let a = &e[0].alpha();
         assert!(a.get(40, 50) > 0.9, "{}", a.get(40, 50));
         assert!(a.get(100, 50) < 0.05, "erased centre {}", a.get(100, 50));
         assert!(a.get(40, 5) < 0.01);

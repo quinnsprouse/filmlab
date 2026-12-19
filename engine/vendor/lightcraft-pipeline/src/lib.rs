@@ -31,6 +31,7 @@ pub mod dust;
 pub mod film_hook;
 pub mod finish;
 pub mod geometry;
+pub mod libm;
 pub mod local;
 pub mod local_tone;
 pub mod lut;
@@ -39,7 +40,9 @@ pub mod optics;
 pub mod output;
 pub mod profiles;
 pub mod redeye;
+pub mod resident;
 pub mod spots;
+pub mod stop;
 pub mod tone;
 pub mod transform;
 pub mod upright;
@@ -55,6 +58,7 @@ use std::sync::{Arc, Mutex};
 
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
+pub use resident::{DisplayParams, SceneParams, ScenePlanes, scene_planes};
 pub use tone::ToneMap;
 
 /// A raw source's own colour model, for white balance: like Lightroom, a white balance
@@ -261,6 +265,11 @@ impl Default for StageCache {
 }
 
 impl StageCache {
+    /// A cache that holds the last `capacity` output sizes.
+    pub fn with_capacity(capacity: usize) -> StageCache {
+        StageCache { capacity: capacity.max(1), ..StageCache::default() }
+    }
+
     /// Drop everything (e.g. when memory is needed).
     pub fn clear(&self) {
         self.lock().clear();
@@ -508,10 +517,21 @@ pub const HDR_HISTOGRAM_DRAG_EDGE: usize = 192;
 /// high-bit-depth, windowed and proofed requests (their histogram stays the image's).
 pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Option<Histogram> {
     // a drag's drafts keep their own histogram: a second render per tick would slow them down
-    if !s.hdr.enabled || req.depth != OutputDepth::U8 || req.window.is_some() || req.proof.is_some() || req.quality == Quality::Draft {
+    if req.quality == Quality::Draft {
         return None;
     }
-    let k = (HDR_HISTOGRAM_EDGE as f64 / req.max_w.max(req.max_h).max(1) as f64).min(1.0);
+    hdr_histogram_at(src, info, s, req, HDR_HISTOGRAM_EDGE)
+}
+
+pub fn drag_hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Option<Histogram> {
+    hdr_histogram_at(src, info, s, req, HDR_HISTOGRAM_DRAG_EDGE)
+}
+
+fn hdr_histogram_at(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, edge: usize) -> Option<Histogram> {
+    if !s.hdr.enabled || req.depth != OutputDepth::U8 || req.window.is_some() || req.proof.is_some() {
+        return None;
+    }
+    let k = (edge as f64 / req.max_w.max(req.max_h).max(1) as f64).min(1.0);
     let size = |v: usize| ((v as f64 * k).round() as usize).max(1);
     let hreq = RenderRequest {
         max_w: size(req.max_w),
@@ -556,7 +576,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Src::Shared(a) => a,
     };
     let plan = plan(src_img, info, s, req);
-    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = plan;
+    let Plan { w, h, px_per_long, .. } = plan;
     let s = &*plan.settings;
 
     let shared = match (&src, cache) {
@@ -570,10 +590,16 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     // at its size), which it then takes instead of evaluating them again
     let film = film_hook::current().filter(|f| f.precomputed());
     let kept = film.as_ref().and_then(|f| f.masks()).filter(|m| masks::same_masks(m, &s.masks, w, h));
-    if film.is_some() && req.overlay == Overlay::None && (kept.is_some() || (shared.is_none() && s.masks.is_empty())) {
+    let overlay_ok = match req.overlay {
+        Overlay::None => true,
+        Overlay::AllMasks { .. } => kept.is_some(),
+        Overlay::Mask { id, .. } => kept.as_ref().is_some_and(|m| m.iter().any(|e| e.id == u32::from(id))),
+        _ => false,
+    };
+    if film.is_some() && overlay_ok && (kept.is_some() || (shared.is_none() && s.masks.is_empty())) {
         let hollow = Arc::new(Rgb32f { width: w, height: h, data: Vec::new() });
         let plane = Arc::new(Plane { width: w, height: h, data: Vec::new() });
-        let prep = Prepared {
+        let mut prep = Prepared {
             img: hollow,
             log_l: plane.clone(),
             base: plane,
@@ -586,15 +612,38 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
             px_per_long,
         };
         lap("prepare (precomputed)", &mut t);
-        return finish_rendered(&prep, info, req, &plan, src_img, edit, &mut t);
+        return finish_rendered(&mut prep, info, req, &plan, src_img, edit, &mut t);
     }
+    if stop::stopped() {
+        return unwanted();
+    }
+    let Some(mut prep) = prepared(src_img, shared, info, req, &plan, &mut t) else { return unwanted() };
+    if stop::stopped() {
+        return unwanted();
+    }
+    finish_rendered(&mut prep, info, req, &plan, src_img, edit, &mut t)
+}
+
+pub(crate) fn prepared(
+    src_img: &Rgb32f,
+    shared: Option<(&Arc<Rgb32f>, &StageCache)>,
+    info: &SourceInfo,
+    req: &RenderRequest,
+    plan: &Plan<'_>,
+    t: &mut Option<std::time::Instant>,
+) -> Option<Prepared> {
+    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
+    let s = &*plan.settings;
     let cached = shared.and_then(|(a, c)| c.get(a, geo));
     // (an `Option` so an uncached render can move the buffer on below)
     let mut sampled = Some(match &cached {
         Some(e) => e.sampled.clone(),
         None => Arc::new(frame.sample(src_img, w, h)),
     });
-    lap("sample", &mut t);
+    lap("sample", t);
+    if stop::stopped() {
+        return None;
+    }
 
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => img,
@@ -606,12 +655,15 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                 (Some(_), Some(a)) => a.par_copy(),
                 _ => sampled.take().map(Arc::unwrap_or_clone).unwrap_or_else(|| frame.sample(src_img, w, h)),
             };
-            lin_cpu(&mut img, info, &plan);
+            lin_cpu(&mut img, info, plan);
             local::denoise(&mut img, s, detail_scale);
             Arc::new(img)
         }
     };
-    lap("wb/spots/nr", &mut t);
+    lap("wb/spots/nr", t);
+    if stop::stopped() {
+        return None;
+    }
     let mut planes = match cached.map(|e| e.planes) {
         Some(p) if p.key == lin_key => p,
         // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
@@ -625,11 +677,17 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
-    lap("prepare", &mut t);
+    lap("prepare", t);
     if let (Some((a, c)), Some(sampled)) = (shared, sampled) {
         c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), planes });
+    } else {
+        drop(lin);
     }
-    finish_rendered(&prep, info, req, &plan, src_img, edit, &mut t)
+    Some(prep)
+}
+
+fn unwanted() -> Rendered {
+    Rendered { image: Rgba8::new(0, 0), histogram: Histogram::of_srgb8(&Rgba8::new(0, 0)), deep: None }
 }
 
 /// Print a stage's time under `LIGHTCRAFT_PROFILE` (`t` is set only then) and restart the clock.
@@ -644,7 +702,7 @@ fn lap(what: &str, t: &mut Option<std::time::Instant>) {
 /// The per-pixel stage, histogram and overlays of [`render_impl`] on its prepared planes.
 #[allow(clippy::too_many_arguments)]
 fn finish_rendered(
-    prep: &Prepared,
+    prep: &mut Prepared,
     info: &SourceInfo,
     req: &RenderRequest,
     plan: &Plan<'_>,
@@ -656,7 +714,7 @@ fn finish_rendered(
     // why: Filmlab: a capture-only film hook takes the pass's scene (`ToneHook::capture`) and the render's own
     // pixels go unused, so none are made: the image keeps only the size it would have had, and no histogram
     if let Some(film) = film_hook::current().filter(|f| f.capture_only()) {
-        finish::finish(prep, s, frame, info, req.space, None, None);
+        finish::capture(prep, s, frame, info, req.space);
         film.captured_masks(prep.masks.clone());
         lap("capture", t);
         let (width, height) = match plan.keep {
@@ -674,11 +732,14 @@ fn finish_rendered(
     }
     let image = finish::finish(prep, s, frame, info, req.space, req.display.as_ref(), req.proof);
     lap("finish", t);
-    let cut = |i: &Rgba8| match plan.keep {
+    // (Filmlab: a pass that made only a film hook's part of the frame made no more than is kept)
+    let partial = film_hook::current().is_some_and(|f| f.precomputed() && f.part().is_some());
+    let keep = plan.keep.filter(|_| !partial);
+    let cut = |i: &Rgba8| match keep {
         Some(k) => i.crop(k.x, k.y, k.w, k.h),
         None => i.clone(),
     };
-    let histogram = match plan.keep {
+    let histogram = match keep {
         Some(_) => Histogram::of_srgb8(&cut(&image)),
         None => Histogram::of_srgb8(&image),
     };
@@ -687,7 +748,7 @@ fn finish_rendered(
     let mask = overlay_alpha(req.overlay, plan, prep);
     let masks = overlay_alphas_all(req.overlay, plan, prep);
     visualize::apply(&mut image, req.overlay, plan, mask.as_ref(), masks.as_deref());
-    let mut image = if plan.keep.is_some() { cut(&image) } else { image };
+    let mut image = if keep.is_some() { cut(&image) } else { image };
     if req.overlay == Overlay::HdrRange && edit.hdr.enabled {
         // the HDR rendition of the same request says how far above SDR white each pixel goes
         let hreq = RenderRequest { depth: OutputDepth::F32Hdr, overlay: Overlay::None, proof: None, ..*req };
@@ -736,7 +797,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
 fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> {
     let m = o.mask(&plan.settings)?;
     if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-        return Some(e.alpha.clone());
+        return Some(e.alpha());
     }
     let ev = plan.settings.light.exposure as f32;
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
@@ -752,7 +813,7 @@ fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Ve
     let mut out = Vec::new();
     for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-            out.push(e.alpha.clone());
+            out.push(e.alpha());
         } else {
             out.push(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()));
         }

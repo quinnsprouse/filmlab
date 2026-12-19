@@ -1,64 +1,75 @@
-use serde_json::Value;
+use gpui_kit::AsyncApp;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use super::{Answer, Output};
+use super::{Answer, Output, args, edit};
+use crate::mcp::skill;
+use crate::ui::driver::Driver;
 
-const WORKFLOW: &str = "\
-Filmlab = LightCraft's raw developer + FilmVision Pro's film emulation (negative LUT -> print LUT, with FilmVision's texture: \
-halation, grain, film blur, dust). The window shows every change live; the user may be watching.
-Loop: status -> open_folder(path) -> list_photos -> open_photo(id) -> preview (look) + analyze (measure) -> change -> preview again.
-Changes: set_controls for sliders (ids from catalog controls; relative strings like \"+0.3\" work), set_film for the film look, \
-command for crop / masks / healing / white balance and anything else LightCraft can do (catalog commands). Each change is one \
-undo step (history) and is saved to the photo's XMP sidecar automatically.
-Look closely: preview region=[x0,y0,x1,y1] (0-1 of the cropped frame) renders that area at full detail; analyze gives numbers \
-for the same region. view drives the window (zoom, tool, mode) when you want the user to see something.
-Other photos: get_edit, set_controls, set_film, command, history, snapshots, profiles, preview and analyze take photo=<id> to \
-work on that photo without opening it (its own history; saved like any edit; status lists them under sessions). Without photo \
-they act on the open photo. Calls on different photos run at the same time; calls on one photo run in order.
-Keep states: snapshots save/restore named states of one photo; profiles save a look to apply to other photos (amount 0-200%).
-Finish with export when asked. Prefer small steps and check each with preview or analyze.";
+/// Each rare operation's arguments, for `guide schema`.
+const SCHEMAS: &[(&str, &str)] = &[
+    ("photos.folder", "{path (~ ok), wait?: bool, default true}"),
+    ("photos.list", "{filter?: all|picks|rejected|edited|unedited, offset?, limit? (default 50), detail?: bool adds camera, exposure, size}"),
+    ("photos.flags", "{ids: [id], flag?: pick|reject|none, rating?: 0-5, label?: string (\"\" clears)}"),
+    ("photos.open", "{id}: shows the photo in Develop for the user and waits for it to render"),
+    ("photos.export", "{ids?: [id] (default the open photo), format?: jpeg|png|tiff, bit_depth?: 8|16, color_space?: srgb|displayP3|adobeRgb, sharpen?: none|screen|matte|glossy, sharpen_amount?: low|standard|high, metadata?: all|copyright|none, remove_location?: bool, long_edge?, quality?: 1-100 (90), folder? (~ ok, made if missing; default <photo folder>/Exports), name? (one photo)}"),
+    ("view", "{mode?: library|develop, tool?: edit|crop|heal|masks, zoom?: \"fit\"|\"100\"|\"2\", at?: [x, y] 0-1, compare?: before|after, select?: [id], rail?: bool}"),
+    ("profiles", "list {}; apply {photo?, id or name, amount?: 0-200 (100)}; save {photo?, name, groups?: [group]} and delete {id or name} only when the user asks"),
+    ("edit.actions", "command {name, params} (guide schema command.<prefix>); undo, redo; go_to {step}; snapshot.save|restore|delete {name}"),
+    ("edit.paste", "paste: {from? (default the open photo), groups?: [look | all | film, profile, treatment, whiteBalance, light, toneCurve, color, colorMixer, colorGrading, effects, vignette, grain, detail, optics, geometry, crop, masks, spots, redEye, lensBlur, calibration], amount?: 1-200 (film's stocks switch at 50), match?: [exposure, wb]}; photo: the targets"),
+    ("film", "{physical?: {stock: portra400|gold200|fuji400h|cinestill800t|ektachrome100|trix400, output_mode?: ra4|noritsu|frontier, paper?: auto|endura|premier|crystal|fiber, format?: mm35|mm6x7|mm4x5, film_ev?: -2..3, push_stops?: -2..3, auto_print?: bool, enlarger_ev?: -3..3, paper_grade?: 0.5..1.8, enlarger_cmy?: [c,m,y] -50..50, depth_sculpt?: 0..1, halation?: 0..2, grain?: 0..2, lens_character?: 0..2, tungsten_filter?: bool} | null, negative?, print?, utility? (ids from guide film; null turns it off), gauge?: 16|35|65|120, halation?: {on, amount 0-2, hue 0-1, sat 0-1, radius 1-10, highlights_only}, grain?: {structure: stills|cine, amount 0-1, size 0-4, softness 0-1, defocus 0.5-1, color 0-1, highlights 0-1}, blur?: 0-0.2, dust?: {on, size 1.2-4, softness 0-0.5}}"),
+    ("look", "args: {quality?: 30-95 (JPEG), values?: {control: value} and curve? (compare: tried on top of to, saving nothing), detail?: bool (compare: every statistic)}; edge: image long edge (preview 768, sheets fit the count, compare 512); analyze image \"curve\" with scopes [\"curve\"] draws the curve, from a ghost"),
+    ("look.mask", "args: {id? or trial? (neither: list masks), component?, overlay?: rubylith|rubylith_bw|on_black|on_white|matte|contour, focus?: mask|frame, format?: png|jpeg, detail?: bool}; without overlay: coverage_pct, bbox, soft_edge_pct; overlay PNG cropped to the mask, <= 512 px"),
+    ("look.people", "args: {labels?: bool (numbered overlay)}: people [{id 1-based left to right, bbox}], people_rev"),
+    ("look.depth", "args: {points?: [[x, y]] 0-1, map?: bool}: each point's z (0 near-1 far, what depth masks use) and m (metres, omitted for relative depth)"),
+    ("look.compare.mask", "image: pair; args: {patch: mask patch (edit.mask), mask? id, channel?: alpha|grade|both, overlay?, focus?, format?}: tries the patch, saving nothing; returns the alpha change and trial \"mT...\""),
+    ("edit.mask", "action mask, args: {trial} commits a look compare trial, or a patch {id? (none: new mask), delete?: true, name?, visible?, invert?, source?: {kind: portrait, person?: n|all, people_rev?, target: person|face_skin|body_skin|hair|eyes|eyebrows|lips|teeth|neck|ears|clothes} | {kind: sam3, text?, points?, exclude?, box?, scope?: part|whole|broad} | {kind: depth, lo, hi, feather?}, edge?: {shift?, feather?, refine?: {method: auto|off|guided|vitmatte, amount?}}, values?: {control: value}, components?: [{op: add|subtract|intersect, source, invert?} | {op: set, component, source?, invert?, combine?} | {op: delete, component}]}; one undo step"),
+];
 
-const FILM: &str = "\
-The film look is FilmVision: set_film negative + print (stock ids from catalog stocks; negative=null removes the film). \
-Default pairing: negative \"Negative/Vision3 250D\" with print \"Print/I- Standard/Print SA1 Kodak 2393\". \
-gauge 16/35/65/120 applies FilmVision's own grain, halation radius and film blur for that format (65 = fine, 16 = heavy). \
-halation: amount 0-2 (FilmVision stock 0.5), hue 0-1 (0.45 warm red-orange), sat 0-1, radius, highlights_only. \
-grain: amount, size, softness, defocus. dust: on, size, softness. blur: film softness. \
-The film stage works best on a well-exposed, neutral scene: set exposure and white balance first, then judge the film. \
-Light contrast/whites/blacks act before and after the film as FilmVision's contrast and scan levels.";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guide {
+    topic: String,
+    filter: Option<String>,
+}
 
-const CONTROLS: &str = "\
-catalog controls lists every slider: id, range, default, step, by section (light, color, wb, effects, detail, optics, ...). \
-get_edit shows the values that differ from default. set_controls takes many ids at once as one step. \
-Exposure is in stops; most others are -100..100. White balance: wb.temp / wb.tint (or command develop.wb for as-shot/auto).";
+fn text(t: &str) -> Answer {
+    Ok(Output { text: t.to_string(), images: Vec::new(), error: false })
+}
 
-const MASKS: &str = "\
-Local adjustments are masks: command mask.add {kind: linear|radial|luminanceRange|colorRange|subject|sky|background} returns \
-activeMask (an id). Shape it with mask.update {id, component, shape}, adjust it with mask.adjust {id, values: {exposure: 0.5, \
-...}}, refine edges with mask.refine, invert with mask.invert, delete with mask.delete. catalog commands filter=mask lists all \
-of them with params. Check the result with preview (a region around the masked area).";
+pub fn guide(driver: &Driver, cx: &mut AsyncApp, value: Value) -> Answer {
+    let p: Guide = args(value)?;
+    let filter = p.filter.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    let topic = p.topic.as_str();
+    match topic {
+        "controls" => edit::catalog(driver, cx, json!({"kind": "controls", "filter": filter})),
+        "film" => {
+            let stocks = edit::catalog(driver, cx, json!({"kind": "stocks", "filter": filter}))?;
+            text(&format!("{}\n{}", skill::topic_text("film").unwrap_or_default(), stocks.text))
+        }
+        "schema" => {
+            let wanted = filter.ok_or_else(|| format!("give filter: an operation ({}) or command.<prefix>", operations()))?;
+            if let Some(prefix) = wanted.strip_prefix("command") {
+                return edit::catalog(driver, cx, json!({"kind": "commands", "filter": prefix.trim_start_matches('.')}));
+            }
+            let found: Vec<String> = SCHEMAS.iter().filter(|(n, _)| n.starts_with(wanted) || wanted.starts_with(n)).map(|(n, s)| format!("{n}: {s}")).collect();
+            if found.is_empty() {
+                return Err(format!("no schema for {wanted}; operations: {}, command.<prefix>", operations()));
+            }
+            text(&found.join("\n"))
+        }
+        _ => {
+            let Some(body) = skill::topic_text(topic) else {
+                return Err(format!("no guide on {topic}; topics: {}, controls, schema", skill::topics().collect::<Vec<_>>().join(", ")));
+            };
+            if filter.is_some() {
+                return Err(format!("{topic} is one text; filter narrows controls, film and schema"));
+            }
+            text(body)
+        }
+    }
+}
 
-const CROP: &str = "\
-Crop and straighten with commands: crop.aspect {aspect: \"original\"|\"free\"|\"1x1\"|\"4x5\"|\"2x3\"|\"16x9\"|[w,h]}, \
-crop.straighten {angle} or develop.set {values:{\"crop.angle\": deg}}, crop.autoStraighten, crop.rotateAspect, crop.reset. \
-catalog commands filter=crop lists the rest. preview always shows the cropped frame; view tool=crop shows the crop UI.";
-
-const QA: &str = "\
-Targets that read as well-made film photos (display values 0-1 from analyze): whites p99.5 ~0.87-0.92 (don't leave them \
-dull at 0.7); shadows p5 >= ~0.07 unless the scene is meant to be dark; clip% white < ~0.5 unless there are speculars; \
-neutral_cast a/b near 0, slightly warm (b +1..+4) for daylight; skin natural and warm, never magenta. Warm, organic film \
-tones, not oversaturated (chroma p90 roughly 20-45). Keep moody scenes moody. Level horizons (crop.autoStraighten). \
-Always compare against before=true and inspect faces/skies at full detail with a region preview.";
-
-pub fn guide(value: Value) -> Answer {
-    let topic = value["topic"].as_str().unwrap_or("workflow");
-    let text = match topic {
-        "workflow" => WORKFLOW,
-        "film" => FILM,
-        "controls" => CONTROLS,
-        "masks" => MASKS,
-        "crop" => CROP,
-        "qa" => QA,
-        other => return Err(format!("no guide on {other}; topics: workflow, film, controls, masks, crop, qa")),
-    };
-    Ok(Output { text: text.to_string(), images: Vec::new(), error: false })
+fn operations() -> String {
+    SCHEMAS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
 }

@@ -163,7 +163,7 @@ pub fn normalize_wb(d: &mut DevelopSettings, info: &SourceInfo) {
 /// Self-guided filter (He et al.) on a single plane with Gaussian windows of `sigma` px.
 pub fn guided(p: &Plane, sigma: f32, eps: f32) -> Plane {
     let (ma, mb) = guided_coeffs(p, sigma, eps);
-    guided_apply(p, &ma, &mb)
+    guided_apply(p, ma, &mb)
 }
 
 /// Blurred guided-filter coefficients (mean a, mean b) of `p`; every pass row-parallel, and the
@@ -179,15 +179,14 @@ fn guided_coeffs(p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
 }
 
 /// `q = a·p + b` per pixel.
-fn guided_apply(p: &Plane, a: &Plane, b: &Plane) -> Plane {
-    let mut q = Plane::new(p.width, p.height);
+fn guided_apply(p: &Plane, mut a: Plane, b: &Plane) -> Plane {
     let w = p.width;
-    for_rows(&mut q.data, w, |y, row| {
-        for ((v, pv), (av, bv)) in row.iter_mut().zip(p.row(y)).zip(a.row(y).iter().zip(b.row(y))) {
-            *v = av * pv + bv;
+    for_rows(&mut a.data, w, |y, row| {
+        for ((v, pv), bv) in row.iter_mut().zip(p.row(y)).zip(b.row(y)) {
+            *v = *v * pv + bv;
         }
     });
-    q
+    a
 }
 
 /// Fast guided filter (He & Sun 2015): coefficients computed on a `s×` subsampled plane and
@@ -203,7 +202,7 @@ pub fn guided_fast(p: &Plane, sigma: f32, eps: f32) -> Plane {
     let lo = resize(p, lw, lh, Filter::Box);
     let (ma, mb) = guided_coeffs(&lo, sigma / s as f32, eps);
     let up = |c: &Plane| resize(c, p.width, p.height, Filter::Bilinear);
-    guided_apply(p, &up(&ma), &up(&mb))
+    guided_apply(p, up(&ma), &up(&mb))
 }
 
 /// Separable median (`2r+1` px along each row, then each column; clamped edges). It keeps the
@@ -303,9 +302,21 @@ fn median_row_wide(src: &[f32], out: &mut [f32], r: usize) {
 fn transpose(p: &Plane) -> Plane {
     let (w, h) = (p.width, p.height);
     let mut t = Plane::new(h, w);
-    for_rows(&mut t.data, h, |x, row| {
-        for (y, v) in row.iter_mut().enumerate() {
-            *v = p.data[y * w + x];
+    if w == 0 || h == 0 {
+        return t;
+    }
+    const TILE: usize = 64;
+    for_rows(&mut t.data, h * TILE, |bx, strip| {
+        let x0 = bx * TILE;
+        let x1 = (x0 + TILE).min(w);
+        for y0 in (0..h).step_by(TILE) {
+            let y1 = (y0 + TILE).min(h);
+            for y in y0..y1 {
+                let src = &p.data[y * w + x0..y * w + x1];
+                for (dx, &v) in src.iter().enumerate() {
+                    strip[dx * h + y] = v;
+                }
+            }
         }
     });
     t
@@ -487,6 +498,7 @@ pub(crate) struct Planes {
     pub dark: Option<(u32, Arc<Plane>, f32)>,
     /// Blurred chromaticity (local Moiré / Noise).
     pub chroma: Option<(u32, Arc<Rgb32f>)>,
+    pub masks: Vec<(u64, Arc<Plane>)>,
 }
 
 impl Planes {
@@ -494,7 +506,7 @@ impl Planes {
     /// enough for a draft: the wide blurs (base, clarity, dehaze, chromaticity). Its `key` matches
     /// no image, so only another draft takes them.
     pub fn for_other_nr(self) -> Planes {
-        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, ..self }
+        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, masks: Vec::new(), ..self }
     }
 }
 
@@ -531,6 +543,37 @@ pub fn dark_of(c: [f32; 3]) -> f32 {
     c[0].min(c[1]).min(c[2])
 }
 
+const HAZE_EPS: f32 = 0.25;
+const HAZE_FLOOR: f32 = 1e-4;
+
+fn haze(img: &Rgb32f, sigma: f32) -> Plane {
+    let dark = img.map(dark_of);
+    let guide = dark.map(|v| (v.max(0.0) + HAZE_FLOOR).log2());
+    guided_by_fast(&guide, &dark, sigma, HAZE_EPS)
+}
+
+fn guided_by_fast(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
+    use lightcraft_raster::resample::{Filter, resize};
+    let s = guided_fast_step(sigma);
+    let (lw, lh) = (guide.width.div_ceil(s).max(1), guide.height.div_ceil(s).max(1));
+    let down = |q: &Plane| if s <= 1 { q.clone() } else { resize(q, lw, lh, Filter::Box) };
+    let (gi, pi) = par_join(|| down(guide), || down(p));
+    let sg = sigma / s as f32;
+    let ((mi, mp), (mip, mii)) = par_join(
+        || par_join(|| gaussian(&gi, sg), || gaussian(&pi, sg)),
+        || par_join(|| gaussian(&gi.zip_map(&pi, |a, b| a * b), sg), || gaussian(&gi.map(|a| a * a), sg)),
+    );
+    let a = Plane::from_fn(gi.width, gi.height, |x, y| {
+        let (i, m) = (mi.get(x, y), mp.get(x, y));
+        (mip.get(x, y) - i * m) / ((mii.get(x, y) - i * i).max(0.0) + eps)
+    });
+    let b = Plane::from_fn(gi.width, gi.height, |x, y| mp.get(x, y) - a.get(x, y) * mi.get(x, y));
+    let (ma, mb) = par_join(|| gaussian(&a, sg), || gaussian(&b, sg));
+    let up = |c: &Plane| if s <= 1 { c.clone() } else { resize(c, guide.width, guide.height, Filter::Bilinear) };
+    let (ua, ub) = par_join(|| up(&ma), || up(&mb));
+    guided_apply(guide, ua, &ub)
+}
+
 /// Radius of the local Moiré / colour-noise chromaticity blur, as a fraction of the long edge.
 pub const CHROMA_SIGMA: f32 = 0.004;
 
@@ -546,7 +589,7 @@ pub struct PlaneSigmas {
     pub clarity: Option<f32>,
     /// Texture / sharpening band (Gaussian).
     pub texture: Option<f32>,
-    /// Dehaze dark channel (Gaussian).
+    /// Dehaze dark channel (guided by its own log, so it keeps to its side of an edge).
     pub dark: Option<f32>,
     /// Chromaticity blur for local Moiré / colour noise (Gaussian).
     pub chroma: Option<f32>,
@@ -592,9 +635,32 @@ pub(crate) fn prepare(
     planes: &mut Planes,
     mattes: Option<&masks::Mattes>,
 ) -> Prepared {
-    let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let PlaneSigmas { base: base_sigma, base_detail, clarity: clarity_sigma, texture: texture_sigma, dark: dark_sigma, chroma: chroma_sigma } =
         plane_sigmas(s, px_per_long, q);
+    let needs_log_l = base_sigma.is_some()
+        || clarity_sigma.is_some()
+        || texture_sigma.is_some()
+        || s.masks.iter().any(|m| m.visible);
+    if !needs_log_l && dark_sigma.is_none() && chroma_sigma.is_none() {
+        let empty = Arc::new(Plane { width: 0, height: 0, data: Vec::new() });
+        return Prepared {
+            img,
+            log_l: empty.clone(),
+            base: empty,
+            clarity_blur: None,
+            texture_blur: None,
+            dark: None,
+            chroma_blur: None,
+            air: 1.0,
+            masks: Arc::new(Vec::new()),
+            px_per_long,
+        };
+    }
+    let log_l = if needs_log_l {
+        planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone()
+    } else {
+        Arc::new(Plane { width: 0, height: 0, data: Vec::new() })
+    };
 
     let Planes { base: sb, clarity: sc, texture: st, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -618,7 +684,7 @@ pub(crate) fn prepare(
                             dark_sigma.map(|sg| match sd {
                                 Some((k, d, air)) if *k == sg.to_bits() => (d.clone(), *air),
                                 _ => {
-                                    let d = timed("dehaze", || Arc::new(gaussian(&img.map(dark_of), sg)));
+                                    let d = timed("dehaze", || Arc::new(haze(&img, sg)));
                                     let air = airlight(&d);
                                     *sd = Some((sg.to_bits(), d.clone(), air));
                                     (d, air)
@@ -636,7 +702,7 @@ pub(crate) fn prepare(
         None => (None, 1.0),
     };
     let ev = s.light.exposure as f32;
-    let masks = Arc::new(timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes)));
+    let masks = Arc::new(timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, &mut planes.masks)));
     Prepared { img, log_l, base, clarity_blur, texture_blur, dark, chroma_blur, air, masks, px_per_long }
 }
 
@@ -646,7 +712,7 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
-    airlight(&gaussian(&img.map(dark_of), sigma))
+    airlight(&haze(&img, sigma))
 }
 
 /// How many airlight proxies [`frame_proxy`] keeps (one per photo and frame being zoomed into; each ≤ 1.8 MB).

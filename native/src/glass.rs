@@ -3,12 +3,21 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSGlassEffectView, NSGlassEffectViewStyle, NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::CAMetalLayer;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub fn renderer_view(window: &Window) -> Option<Retained<NSView>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
     unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
+}
+
+pub fn cap_gpui_drawables(window: &Window) {
+    let Some(view) = renderer_view(window) else { return };
+    let Some(layer) = view.layer() else { return };
+    if let Ok(metal) = layer.downcast::<CAMetalLayer>() {
+        metal.setMaximumDrawableCount(2);
+    }
 }
 
 fn frame_in(parent: &NSView, view: &NSView, b: Bounds<Pixels>) -> NSRect {

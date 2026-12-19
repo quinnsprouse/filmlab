@@ -4,7 +4,7 @@ use crate::halation_tables::{
     DOWN_SD, F_BELOW_SLOPE, F_GRID, FROM_DWG, KAPPA, KERNEL_TRUNCATE, LAYER_RATES, LEVEL_MAX, LEVEL_SWITCH, LEVEL_VAR, MASK_COEF, MASK_SIGMA, MASK_TERMS, MASK_TRUNCATE,
     SIGMA0, TO_DWG, UP_SD,
 };
-use crate::pyramid::{Level, Span};
+use crate::pyramid::Level;
 use crate::texture::{Curves, Plane, Region, Size, flat_tone};
 
 // why: Resolve blurs an octave on the deepest level n ≤ LEVEL_MAX where (sigma/2^n)² ≥ LEVEL_SWITCH (scratchpad
@@ -141,14 +141,14 @@ impl Octave {
         if self.level == 0 { r + 2 } else { self.scale() * (r + 3) + self.down.len() / 2 + 2 }
     }
 
-    fn blurred(&self, base: &Level, frame: Size) -> Level {
+    fn blurred<const N: usize>(&self, base: &Level<N>, frame: Size) -> Level<N> {
         if self.level == 0 {
-            return base.blur(&self.kernel, false).blur(&self.kernel, true);
+            return base.blurred(&self.kernel);
         }
         let s = self.scale();
-        let level = base.reduce(&self.down, s, false).reduce(&self.down, s, true);
-        let level = level.blur(&self.kernel, false).blur(&self.kernel, true);
-        level.expand(&self.up, s, frame.w, false).expand(&self.up, s, frame.h, true)
+        let level = base.reduced(&self.down, s);
+        let level = level.blurred(&self.kernel);
+        level.expanded(&self.up, s, frame)
     }
 }
 
@@ -196,7 +196,7 @@ impl Halation {
             return None;
         }
         let (amount, hue, sat) = (f64::from(p.amount), f64::from(p.hue), f64::from(p.sat));
-        let s0 = SIGMA0 * (f64::from(p.radius) / 4.0) * (frame.h as f64 / 1600.0);
+        let s0 = SIGMA0 * (f64::from(p.radius) / 4.0) * (frame.short_edge() as f64 / 1600.0);
         let per_layer: [[f64; 3]; 3] = std::array::from_fn(|j| layer_weights(amount, std::array::from_fn(|k| layer_share(j, k, hue, sat))));
         let weights = std::array::from_fn(|k| std::array::from_fn(|j| per_layer[j][k] as f32));
         let octaves = std::array::from_fn(|k| Octave::of(s0 * f64::from(1u32 << k), KERNEL_TRUNCATE));
@@ -264,17 +264,15 @@ pub(crate) fn back(acc: [f32; 3], curves: &Curves) -> [f32; 3] {
 /// `cand` holds the clipped candidate over `out` grown by `reach`; returns the halated code values over `out`.
 pub(crate) fn apply(cand: &Plane<[f32; 3]>, frame: Size, out: Region, h: &Halation, curves: &Curves) -> Vec<[f32; 3]> {
     let region = cand.region;
-    let span = |lo: usize, len: usize, n: usize| Span { lo, hi: lo + len, n };
-    let (x0, y0) = (span(region.x, region.w, frame.w), span(region.y, region.h, frame.h));
     let lifted = |c: [f32; 3]| h.headroom.map_or(c, |r| c.map(|v| r.lift(v)));
-    let u = Level { x: x0, y: y0, data: cand.data.par_iter().map(|&c| layers(lifted(c), curves)).collect() };
+    let u = Level::from_region(region, frame, cand.data.par_iter().map(|&c| layers(lifted(c), curves)).collect());
     let mut sum: Option<Level> = None;
     for (k, o) in h.octaves.iter().enumerate() {
         sum = Some(o.blurred(&u, frame).add_into(h.weights[k], sum.as_ref()));
     }
     let Some(sum) = sum else { return cand.data.clone() };
     let mask = h.mask.as_ref().map(|o| {
-        let m0 = Level { x: x0, y: y0, data: cand.data.par_iter().map(|&c| [weight(lifted(c), curves), 0.0, 0.0]).collect() };
+        let m0 = Level::from_region(region, frame, cand.data.par_iter().map(|&c| [weight(lifted(c), curves)]).collect());
         o.blurred(&m0, frame)
     });
     let total: [f32; 3] = std::array::from_fn(|j| h.weights[0][j] + h.weights[1][j] + h.weights[2][j]);

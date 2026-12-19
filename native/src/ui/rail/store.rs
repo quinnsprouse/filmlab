@@ -7,6 +7,9 @@ use filmlab_engine::core;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::film::FilmSettings;
+use crate::settings::Settings;
+
 pub const LOOK_GROUPS: [&str; 10] = ["film", "profile", "treatment", "toneCurve", "color", "colorMixer", "colorGrading", "effects", "vignette", "calibration"];
 pub const PER_PHOTO_GROUPS: [&str; 8] = ["whiteBalance", "light", "detail", "optics", "geometry", "crop", "masks", "spots"];
 
@@ -65,24 +68,51 @@ pub fn write(profiles: &[Profile]) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_string(profiles) {
-        let _ = std::fs::write(path, text);
+        let _ = crate::files::write_atomic(&path, text.as_bytes());
+    }
+}
+
+pub fn write_soon(profiles: &[Profile]) {
+    let Some(path) = path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(profiles) {
+        crate::files::write_atomic_soon(path, text.into_bytes());
+    }
+}
+
+impl Profile {
+    /// A saved tone curve: a profile that keeps the Tone curve and nothing else, which the curve menu lists.
+    pub fn is_curve(&self) -> bool {
+        self.groups.len() == 1 && self.groups[0] == "toneCurve"
+    }
+
+    /// The film the profile carries: none when it leaves film alone; when its groups include film, the source's film,
+    /// or nothing (a source without film), which turns film off. Profiles saved before groups were kept carry their
+    /// film when they have one.
+    pub fn film_look(&self) -> Option<Option<FilmSettings>> {
+        let film = self.film.as_ref().and_then(FilmSettings::of);
+        match (self.groups.iter().any(|g| g == "film"), self.groups.is_empty()) {
+            (true, _) => Some(film),
+            (false, true) => film.map(Some),
+            (false, false) => None,
+        }
     }
 }
 
 // why: a profile stores every engine group; film's settings travel separately as `film`
-pub fn build(name: &str, settings: &Value, groups: Vec<String>, film: Option<Value>) -> Option<Profile> {
+pub fn build(name: &str, settings: &Settings, groups: Vec<String>, film: Option<Value>) -> Option<Profile> {
     let engine_groups: Vec<&String> = groups.iter().filter(|g| *g != "film").collect();
-    let partial = core::extract_profile(&settings.to_string(), &serde_json::to_string(&engine_groups).ok()?).ok()?;
+    let partial_str = core::extract_profile(&settings.json(), &serde_json::to_string(&engine_groups).ok()?).ok()?;
+    let mut partial: Value = serde_json::from_str(&partial_str).ok()?;
+    crate::ui::batch::sanitize_masks_for_transfer(&mut partial);
     let film = film.filter(|_| groups.iter().any(|g| g == "film"));
-    Some(Profile { id: new_id(), name: name.trim().to_string(), groups, partial: serde_json::from_str(&partial).ok()?, film, created_at: iso_now() })
+    Some(Profile { id: new_id(), name: name.trim().to_string(), groups, partial, film, created_at: iso_now() })
 }
 
-/// The profiles the rail shows, read from disk the first time they're needed.
+/// The profiles the rail shows.
 pub fn shown(rail: &mut super::State) -> &mut Vec<Profile> {
-    if !rail.loaded {
-        rail.profiles = load();
-        rail.loaded = true;
-    }
     &mut rail.profiles
 }
 

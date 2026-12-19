@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const projectRoot =
   process.env.CLAUDE_PROJECT_DIR ?? resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-const docLocations = [".agents/", ".claude/", ".codex/", ".github/", ".scratch/"];
+const docLocations = [".agents/", ".claude/", ".codex/", ".github/", ".scratch/", "native/src/mcp/skill/"];
 
 function isNewDoc(path) {
   return (

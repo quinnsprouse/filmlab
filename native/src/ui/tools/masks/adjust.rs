@@ -84,18 +84,19 @@ fn field_slider(mask: &Mask, field: &'static Field, cx: &mut Context<FilmlabApp>
 }
 
 pub fn mask_adjust(app: &FilmlabApp, mask: &Mask, cx: &mut Context<FilmlabApp>) -> Vec<AnyElement> {
-    let id = mask.id;
     let mut rows = vec![field_slider(mask, &AMOUNT, cx)];
     for group in GROUPS {
         rows.push(folder(group.id, group.title, group.open, true, cx, app, |cx| group.fields.iter().map(|field| field_slider(mask, field, cx)).collect()));
     }
-    rows.push(
-        ParamSlider::new("mask.refine", "Refine edges", mask.refine, 0.0, 100.0)
-            .fallback(0.0)
-            .on_change(on_value(cx, move |app, value, cx| set_refine(app, id, value, cx)))
-            .into_any_element(),
-    );
     rows
+}
+
+pub fn refine_control(mask: &Mask, cx: &mut Context<FilmlabApp>) -> AnyElement {
+    let id = mask.id;
+    ParamSlider::new("mask.refine", "Refine edges", mask.refine, 0.0, 100.0)
+        .fallback(0.0)
+        .on_change(on_value(cx, move |app, value, cx| set_refine(app, id, value, cx)))
+        .into_any_element()
 }
 
 pub fn radial_controls(mask: &Mask, cx: &mut Context<FilmlabApp>) -> Vec<AnyElement> {

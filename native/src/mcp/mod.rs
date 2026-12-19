@@ -1,11 +1,12 @@
 mod prompts;
 mod server;
+mod skill;
 pub mod session;
 pub mod tools;
 
 use std::rc::Rc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -70,7 +71,16 @@ pub fn agent() -> String {
 // why: a client names itself "claude-code" or "Codex CLI"; the header wants the product, capitalised
 fn agent_name(client: &str) -> String {
     let lower = client.to_lowercase();
-    for (needle, name) in [("claude", "Claude"), ("codex", "Codex"), ("cursor", "Cursor"), ("gemini", "Gemini"), ("copilot", "Copilot")] {
+    for (needle, name) in [
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("cursor", "Cursor"),
+        ("gemini", "Gemini"),
+        ("copilot", "Copilot"),
+        ("antigravity", "Antigravity"),
+        ("t3", "T3"),
+        ("windsurf", "Windsurf"),
+    ] {
         if lower.contains(needle) {
             return name.into();
         }
@@ -84,9 +94,7 @@ fn agent_name(client: &str) -> String {
 fn edits(name: &str, args: &Value) -> bool {
     let action = args["action"].as_str().unwrap_or_default();
     match name {
-        "set_controls" | "set_film" | "command" => true,
-        "history" => matches!(action, "undo" | "redo" | "go_to"),
-        "snapshots" => action == "restore",
+        "edit" => !matches!(action, "snapshot.save" | "snapshot.delete"),
         "profiles" => action == "apply",
         _ => false,
     }
@@ -98,25 +106,84 @@ fn touch(driver: &Driver, cx: &mut AsyncApp) {
 
 pub const DEFAULT_PORT: u16 = 47_428;
 
-/// One tool call, handed from the HTTP server's thread to the app's main thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerState {
+    Disabled,
+    Starting(u16),
+    Listening(u16),
+    Error(String),
+}
+
+static SERVER_STATE: Mutex<ServerState> = Mutex::new(ServerState::Disabled);
+
+pub fn server_state() -> ServerState {
+    SERVER_STATE.lock().map(|s| s.clone()).unwrap_or(ServerState::Disabled)
+}
+
+fn set_server_state(state: ServerState) {
+    if let Ok(mut guard) = SERVER_STATE.lock() {
+        *guard = state;
+    }
+}
+
+struct McpRuntime {
+    hub: Rc<session::Hub>,
+    calls: mpsc::UnboundedSender<Call>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    done: Option<tokio::sync::oneshot::Receiver<()>>,
+    generation: u64,
+}
+
+impl Global for McpRuntime {}
+
+pub fn invalidate_photos(ids: Vec<String>, why: &'static str, cx: &mut App) {
+    if let Some(rt) = cx.try_global::<McpRuntime>() {
+        let hub = rt.hub.clone();
+        hub.invalidate_photos(ids, why, cx);
+    }
+}
+
 pub struct Call {
     pub name: String,
     pub args: Value,
-    /// The client's own name for itself, when it gives one.
     pub client: Option<String>,
+    pub cancel: Arc<AtomicBool>,
     pub reply: oneshot::Sender<tools::Output>,
 }
 
 pub fn port() -> u16 {
-    std::env::var("FILMLAB_MCP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
+    std::env::var("FILMLAB_MCP_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| crate::preferences::config().mcp_port)
+}
+
+pub fn enabled() -> bool {
+    if std::env::var("FILMLAB_MCP").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    if std::env::var("FILMLAB_MCP_PORT").is_ok() {
+        return true;
+    }
+    crate::preferences::config().mcp_enabled
 }
 
 pub fn url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/mcp")
 }
 
+/// The photos a call names, when it names any: `photo` (one id or several) or a paste's `to`.
+fn named(args: &Value) -> Option<Vec<String>> {
+    let ids = |v: &Value| match v {
+        Value::String(id) => Some(vec![id.clone()]),
+        Value::Array(ids) => Some(ids.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+        _ => None,
+    };
+    ids(&args["photo"]).or_else(|| ids(&args["to"]))
+}
+
 /// Keeps a stretch of work going: an agent previewing or measuring between edits is still developing.
-fn extend(photo: Option<&str>, driver: &Driver, cx: &mut AsyncApp) {
+fn extend(photos: Option<&[String]>, driver: &Driver, cx: &mut AsyncApp) {
     if presence() != Some(Presence::Developing) {
         return;
     }
@@ -126,7 +193,7 @@ fn extend(photo: Option<&str>, driver: &Driver, cx: &mut AsyncApp) {
     }
     let shown = driver.read(cx, |a, cx| a.develop.read(cx).photo_id.clone()).flatten();
     if on_view() == Some(Presence::Developing)
-        && photo.is_none_or(|p| Some(p) == shown.as_deref())
+        && photos.is_none_or(|ids| shown.as_ref().is_some_and(|s| ids.contains(s)))
         && let Ok(mut last) = LAST_VIEW.lock()
     {
         *last = now;
@@ -148,9 +215,9 @@ fn settle(driver: &Driver, cx: &mut AsyncApp) {
 
 async fn answer(hub: &Rc<session::Hub>, driver: &Driver, cx: &mut AsyncApp, call: Call) {
     if !edits(&call.name, &call.args) {
-        let photo = call.args["photo"].as_str().map(str::to_string);
-        let output = tools::run(hub, driver, cx, &call.name, call.args).await;
-        extend(photo.as_deref(), driver, cx);
+        let photos = named(&call.args);
+        let output = tools::run(hub, driver, cx, &call.name, call.args, call.cancel).await;
+        extend(photos.as_deref(), driver, cx);
         let _ = call.reply.send(output);
         return;
     }
@@ -158,13 +225,13 @@ async fn answer(hub: &Rc<session::Hub>, driver: &Driver, cx: &mut AsyncApp, call
         *agent = agent_name(client);
     }
     let shown = driver.read(cx, |a, cx| a.develop.read(cx).photo_id.clone()).flatten();
-    let on_view = call.args["photo"].as_str().is_none_or(|p| Some(p) == shown.as_deref());
+    let on_view = named(&call.args).is_none_or(|ids| shown.as_ref().is_some_and(|s| ids.contains(s)));
     EDITING.fetch_add(1, Ordering::Relaxed);
     if on_view {
         VIEWERS.fetch_add(1, Ordering::Relaxed);
     }
     touch(driver, cx);
-    let output = tools::run(hub, driver, cx, &call.name, call.args).await;
+    let output = tools::run(hub, driver, cx, &call.name, call.args, call.cancel).await;
     let now = Some(Instant::now());
     if let Ok(mut last) = LAST.lock() {
         *last = now;
@@ -181,13 +248,83 @@ async fn answer(hub: &Rc<session::Hub>, driver: &Driver, cx: &mut AsyncApp, call
     let _ = call.reply.send(output);
 }
 
+static SERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spawn_server(
+    port: u16,
+    calls: mpsc::UnboundedSender<Call>,
+    prev_done: Option<tokio::sync::oneshot::Receiver<()>>,
+    generation: u64,
+) -> (Option<tokio::sync::oneshot::Sender<()>>, Option<tokio::sync::oneshot::Receiver<()>>) {
+    set_server_state(ServerState::Starting(port));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("filmlab-mcp".into()).spawn(move || {
+        server::serve(
+            port,
+            calls,
+            prev_done,
+            shutdown_rx,
+            done_tx,
+            move || SERVER_GEN.load(Ordering::Acquire) == generation,
+            move |state| {
+                if SERVER_GEN.load(Ordering::Acquire) == generation {
+                    set_server_state(state);
+                }
+            },
+        );
+    });
+    match spawned {
+        Ok(_) => (Some(shutdown_tx), Some(done_rx)),
+        Err(e) => {
+            let msg = format!("unable to start thread: {e}");
+            eprintln!("mcp: {msg}");
+            if SERVER_GEN.load(Ordering::Acquire) == generation {
+                set_server_state(ServerState::Error(msg));
+            }
+            (None, None)
+        }
+    }
+}
+
+pub fn reconfigure(enable: bool, port: u16, cx: &mut App) {
+    if !cx.has_global::<McpRuntime>() {
+        return;
+    }
+    let rt = cx.global_mut::<McpRuntime>();
+    if let Some(shutdown) = rt.shutdown.take() {
+        let _ = shutdown.send(());
+    }
+    let prev_done = rt.done.take();
+    rt.generation += 1;
+    let generation = rt.generation;
+    SERVER_GEN.store(generation, Ordering::Release);
+    if !enable {
+        set_server_state(ServerState::Disabled);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        rt.done = Some(done_rx);
+        cx.background_spawn(async move {
+            if let Some(prev) = prev_done {
+                let _ = prev.await;
+            }
+            if SERVER_GEN.load(Ordering::Acquire) == generation {
+                server::remove_discovery();
+            }
+            let _ = done_tx.send(());
+        })
+        .detach();
+        return;
+    }
+    let calls = rt.calls.clone();
+    let (shutdown, done) = spawn_server(port, calls, prev_done, generation);
+    rt.shutdown = shutdown;
+    rt.done = done;
+}
+
 // why: the editor's state lives in GPUI entities on the main thread, so the server only forwards calls; each runs as
 // its own task there, and the hub's locks keep calls on one photo (or on the window) in order while decodes and
 // renders of different photos run side by side on background threads
 pub fn start(app: &Entity<FilmlabApp>, window: AnyWindowHandle, cx: &mut App) {
-    if std::env::var("FILMLAB_MCP").is_ok_and(|v| v == "0") {
-        return;
-    }
     let (calls, mut queue) = mpsc::unbounded::<Call>();
     let driver = Driver { app: app.downgrade(), window };
     let hub = Rc::new(session::Hub::default());
@@ -206,16 +343,21 @@ pub fn start(app: &Entity<FilmlabApp>, window: AnyWindowHandle, cx: &mut App) {
         }
     })
     .detach();
+    let queue_hub = hub.clone();
     cx.spawn(async move |cx| {
         while let Some(call) = queue.next().await {
-            let (hub, driver) = (hub.clone(), driver.clone());
+            let (hub, driver) = (queue_hub.clone(), driver.clone());
             cx.spawn(async move |cx| answer(&hub, &driver, cx, call).await).detach();
         }
     })
     .detach();
-    let port = port();
-    let spawned = std::thread::Builder::new().name("filmlab-mcp".into()).spawn(move || server::serve(port, calls));
-    if let Err(e) = spawned {
-        eprintln!("mcp: unable to start the server thread: {e}");
-    }
+    let generation = 1;
+    SERVER_GEN.store(generation, Ordering::Release);
+    let (shutdown, done) = if enabled() {
+        spawn_server(port(), calls.clone(), None, generation)
+    } else {
+        set_server_state(ServerState::Disabled);
+        (None, None)
+    };
+    cx.set_global(McpRuntime { hub, calls, shutdown, done, generation });
 }

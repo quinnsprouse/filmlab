@@ -19,6 +19,10 @@ pub struct CubeLut {
 }
 
 impl CubeLut {
+    pub fn unit(size: usize, data: Vec<[f32; 3]>) -> CubeLut {
+        CubeLut { id: next_id(), size, min: [0.0; 3], max: [1.0; 3], unit: true, data }
+    }
+
     pub fn parse(text: &str) -> Result<CubeLut, String> {
         let mut size = 0usize;
         let (mut min, mut max) = ([0.0f32; 3], [1.0f32; 3]);
@@ -45,6 +49,7 @@ impl CubeLut {
         if size < 2 || data.len() != size * size * size {
             return Err(format!("expected {} entries for size {size}, found {}", size * size * size, data.len()));
         }
+        data.shrink_to_fit();
         Ok(CubeLut { id: next_id(), size, min, max, unit: min == [0.0; 3] && max == [1.0; 3], data })
     }
 
@@ -194,11 +199,14 @@ pub struct GrainRequest {
     pub size: f32,
     pub softness: f32,
     pub defocus: f32,
+    pub structure: Structure,
+    pub color: f32,
+    pub highlights: f32,
 }
 
 impl Default for GrainRequest {
     fn default() -> Self {
-        GrainRequest { amount: 0.0995, size: 1.0, softness: 0.05, defocus: 1.0 }
+        GrainRequest { amount: 0.0995, size: 1.0, softness: 0.05, defocus: 1.0, structure: Structure::Cine, color: 0.0, highlights: 1.0 }
     }
 }
 
@@ -241,6 +249,7 @@ pub struct FilmRequest {
     pub negative: Option<String>,
     pub print: Option<String>,
     pub utility: Option<String>,
+    pub physical: Option<crate::darkroom::PhysicalRequest>,
     pub texture: bool,
     pub blur: f32,
     pub grain: Option<GrainRequest>,
@@ -251,13 +260,38 @@ pub struct FilmRequest {
 
 impl Default for FilmRequest {
     fn default() -> Self {
-        FilmRequest { negative: None, print: None, utility: None, texture: true, blur: 0.05, grain: Some(GrainRequest::default()), dust: DustRequest::default(), halation: HalationRequest::default(), auto_scan: true }
+        FilmRequest {
+            negative: None,
+            print: None,
+            utility: None,
+            physical: None,
+            texture: true,
+            blur: 0.05,
+            grain: Some(GrainRequest::default()),
+            dust: DustRequest::default(),
+            halation: HalationRequest::default(),
+            auto_scan: true,
+        }
+    }
+}
+
+impl GrainRequest {
+    fn params(self) -> GrainParams {
+        GrainParams { amount: self.amount, size: self.size, softness: self.softness, defocus: self.defocus, structure: self.structure, color: self.color, highlights: self.highlights, seed: 0 }
     }
 }
 
 impl FilmRequest {
+    fn textured_grain(&self) -> Option<GrainParams> {
+        self.grain.map(|g| g.params().textured_part())
+    }
+
+    pub fn finished_grain(&self) -> Option<GrainParams> {
+        self.grain.map(GrainRequest::params).filter(|g| self.texture && g.grains_in_finish())
+    }
+
     pub fn texture_params(&self, native: Size) -> Option<TextureParams> {
-        let grain = self.grain.map(|g| GrainParams { amount: g.amount, size: g.size, softness: g.softness, defocus: g.defocus, seed: 0 });
+        let grain = self.textured_grain();
         let d = self.dust;
         let dust = d.on.then(|| DustParams { size: d.size, softness: d.softness, rows: DustParams::rows_of(native) });
         let h = self.halation;
@@ -266,7 +300,7 @@ impl FilmRequest {
     }
 
     pub fn texture_key(&self) -> String {
-        format!("{}{:?}{:?}{:?}{:?}", self.texture, self.blur, self.grain, self.dust, self.halation)
+        format!("{}{:?}{:?}{:?}{:?}", self.texture, self.blur, self.textured_grain(), self.dust, self.halation)
     }
 }
 
@@ -374,6 +408,10 @@ impl LutLibrary {
 
     pub fn has(&self, id: &str) -> bool {
         self.luts.contains_key(id)
+    }
+
+    pub fn clear(&mut self) {
+        self.luts.clear();
     }
 
     fn get(&self, id: &Option<String>) -> Result<Option<Arc<CubeLut>>, String> {
@@ -496,7 +534,7 @@ use rayon::prelude::*;
 
 use crate::dust::DustParams;
 use crate::halation::HalationParams;
-use crate::grain::GrainParams;
+use crate::grain::{Grain, GrainParams, Structure};
 use crate::texture::{self, Plane, Region, Size, TextureParams};
 
 pub struct Capture {
@@ -590,6 +628,10 @@ impl Drop for Scene {
 }
 
 impl Scene {
+    pub fn from_rgb(w: usize, h: usize, rgb: Vec<[f32; 3]>) -> Scene {
+        Scene { id: next_id(), region: Region::whole(w, h), frame: Size { w, h }, rgb, masks: None }
+    }
+
     pub fn frame(&self) -> Size {
         self.frame
     }
@@ -616,6 +658,7 @@ pub struct Textured {
     pub(crate) rgb: Vec<[f32; 3]>,
     pub(crate) gpu: bool,
     pub(crate) lumas: Option<((u64, u64), Vec<f32>)>,
+    pub(crate) frame: Size,
 }
 
 impl Drop for Textured {
@@ -641,6 +684,7 @@ pub struct Developer {
     pub chain: FilmChain,
     pub light: Light,
     pub texture: Option<TextureParams>,
+    pub grain: Option<GrainParams>,
 }
 
 impl Developer {
@@ -667,7 +711,7 @@ impl Developer {
             Some(p) => texture::texture(code, scene.frame, out, p),
             None => crop(&code, out),
         };
-        Textured { id: next_id(), region: out, rgb, gpu: false, lumas: None }
+        Textured { id: next_id(), region: out, rgb, gpu: false, lumas: None, frame: scene.frame }
     }
 
     fn stocks(&self) -> (u64, u64) {
@@ -690,8 +734,9 @@ impl Developer {
         if textured.gpu {
             return crate::gpu::finish(self, textured, scan);
         }
-        let rgb = textured.rgb.par_iter().map(|c| self.toned(*c, scan)).collect();
-        Some(Toned { region: textured.region, rgb, masks: None, band: false })
+        let mut rgb = vec![[0.0f32; 3]; textured.rgb.len()];
+        self.finish_into(textured, scan, &mut rgb);
+        Some(Toned { region: textured.region, rgb, masks: None, part: false })
     }
 
     /// [`Developer::finish`] into `out`, the region's pixels row by row (an export band's rows of the frame).
@@ -702,12 +747,41 @@ impl Developer {
         if out.len() != textured.rgb.len() {
             return false;
         }
-        out.par_iter_mut().zip(textured.rgb.par_iter()).for_each(|(o, c)| *o = self.toned(*c, scan));
+        let toned = |display: [f32; 3]| self.chain.to_working(scan.linear(display));
+        let Some(g) = self.grain else {
+            out.par_iter_mut().zip(textured.rgb.par_iter()).for_each(|(o, c)| *o = toned(self.chain.display_of(*c)));
+            return true;
+        };
+        let grain = Grain::new(textured.frame, &g);
+        grain.apply(textured.frame, textured.region, g.seed, out, |i, pixel, noise| {
+            *pixel = toned(grain.mix.symmetric_display(textured.rgb[i], noise, |c| self.chain.display_of(c)));
+        });
         true
     }
 
-    fn toned(&self, code: [f32; 3], scan: &Scan) -> [f32; 3] {
-        self.chain.to_working(scan.linear(self.chain.display_of(code)))
+    pub fn finish_srgb8_into(
+        &self,
+        textured: &Textured,
+        scan: &Scan,
+        curves: Option<&[lightcraft_color::spline::Lut1; 3]>,
+        out: &mut [[u8; 4]],
+    ) -> bool {
+        if textured.gpu {
+            return crate::gpu::finish_srgb8_into(self, textured, scan, curves, out);
+        }
+        false
+    }
+
+    pub fn finish_srgb8_present(
+        &self,
+        textured: &Textured,
+        scan: &Scan,
+        curves: Option<&[lightcraft_color::spline::Lut1; 3]>,
+    ) -> Option<(u64, Vec<u32>)> {
+        if textured.gpu {
+            return crate::gpu::finish_srgb8_present(self, textured, scan, curves);
+        }
+        None
     }
 }
 
@@ -716,8 +790,9 @@ pub struct Toned {
     pub(crate) rgb: Vec<[f32; 3]>,
     /// The masks the scene's capture evaluated, handed to the final pass ([`ToneHook::masks`]).
     pub(crate) masks: Option<Arc<Vec<Evaluated>>>,
-    /// The region is a band of the frame's rows, and the final pass makes only those ([`ToneHook::rows`]).
-    pub(crate) band: bool,
+    /// The final pass makes only the region ([`ToneHook::part`]): an export band, or a zoomed window without the
+    /// margin its film was made with.
+    pub(crate) part: bool,
 }
 
 impl ToneHook for Toned {
@@ -736,8 +811,9 @@ impl ToneHook for Toned {
         self.masks.clone()
     }
 
-    fn rows(&self) -> Option<std::ops::Range<usize>> {
-        self.band.then(|| self.region.y..self.region.y + self.region.h)
+    fn part(&self) -> Option<[usize; 4]> {
+        let r = self.region;
+        self.part.then_some([r.x, r.y, r.w, r.h])
     }
 
     // why: `tone` along a row: pixels left of the region repeat its first, those past it its last, the rest are the
